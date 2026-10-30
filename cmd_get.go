@@ -92,6 +92,17 @@ func runGet(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Println("done")
 
+	// GitHub's baseRefOid is the tip of the base branch at some point in time,
+	// not the fork point, so diffing against it shows unrelated changes. Fetch
+	// the base branch and compute the real merge base instead.
+	fmt.Printf("Fetching base branch %s... ", pr.BaseRefName)
+	if base, err := fetchForkPoint(vcs, remote, pr); err != nil {
+		fmt.Printf("failed, using GitHub's base %s: %v\n", pr.BaseRefOID, err)
+	} else {
+		pr.BaseRefOID = base
+		fmt.Printf("done, base %s\n", base[:12])
+	}
+
 	// Create/switch to local branch
 	fmt.Print("Switching to local branch... ")
 	if err := vcs.CreateAndSwitchBranch(prNumber, pr.HeadRefOID); err != nil {
@@ -121,4 +132,18 @@ func runGet(cmd *cobra.Command, args []string) error {
 	fmt.Printf("  %d issue comments\n", len(pr.IssueComments))
 
 	return nil
+}
+
+func fetchForkPoint(vcs VCS, remote string, pr *PullRequest) (string, error) {
+	if err := vcs.FetchBaseBranch(remote, pr.BaseRefName); err != nil {
+		return "", err
+	}
+	base, err := vcs.ForkPoint(pr.HeadRefOID, remote, pr.BaseRefName)
+	if err != nil {
+		return "", err
+	}
+	if len(base) < 12 {
+		return "", fmt.Errorf("no common ancestor found")
+	}
+	return base, nil
 }

@@ -105,7 +105,7 @@ type PullRequest struct {
 	// Branch info
 	BaseRefName string `json:"baseRefName"`
 	HeadRefName string `json:"headRefName"`
-	BaseRefOID  string `json:"baseRefOid"`
+	BaseRefOID  string `json:"baseRefOid"` // merge base of head and base branch (after craft get)
 	HeadRefOID  string `json:"headRefOid"`
 
 	// Review data - the core of what we sync

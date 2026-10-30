@@ -23,6 +23,13 @@ type VCS interface {
 	// FetchPRBranch fetches the PR branch from the remote
 	FetchPRBranch(remote string, prNumber int) error
 
+	// FetchBaseBranch fetches the PR's base branch into its remote-tracking ref
+	FetchBaseBranch(remote, branch string) error
+
+	// ForkPoint returns the merge base of commit and the remote-tracking branch
+	// remote/branch, i.e. the commit the PR diff should be computed against.
+	ForkPoint(commit, remote, branch string) (string, error)
+
 	// CreateAndSwitchBranch creates a local branch for the PR and switches to it.
 	// If the branch exists, it resets it to the fetched PR head.
 	CreateAndSwitchBranch(prNumber int, commitOID string) error
@@ -112,6 +119,15 @@ func (g *GitRepo) FetchPRBranch(remote string, prNumber int) error {
 	// Fetch the PR head ref
 	refspec := fmt.Sprintf("refs/pull/%d/head", prNumber)
 	return g.runNoOutput("fetch", remote, refspec)
+}
+
+func (g *GitRepo) FetchBaseBranch(remote, branch string) error {
+	refspec := fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", branch, remote, branch)
+	return g.runNoOutput("fetch", remote, refspec)
+}
+
+func (g *GitRepo) ForkPoint(commit, remote, branch string) (string, error) {
+	return g.run("merge-base", commit, fmt.Sprintf("refs/remotes/%s/%s", remote, branch))
 }
 
 func (g *GitRepo) CreateAndSwitchBranch(prNumber int, commitOID string) error {
@@ -242,6 +258,19 @@ func (j *JJRepo) FetchPRBranch(remote string, prNumber int) error {
 		return err
 	}
 	return j.runNoOutput("git", "import")
+}
+
+func (j *JJRepo) FetchBaseBranch(remote, branch string) error {
+	refspec := fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", branch, remote, branch)
+	if err := j.runGitNoOutput("fetch", remote, refspec); err != nil {
+		return err
+	}
+	return j.runNoOutput("git", "import")
+}
+
+func (j *JJRepo) ForkPoint(commit, remote, branch string) (string, error) {
+	revset := fmt.Sprintf(`fork_point(%s | remote_bookmarks(exact:%q, exact:%q))`, commit, branch, remote)
+	return j.run("log", "-r", revset, "--no-graph", "-T", "commit_id")
 }
 
 // findGitWorkdir returns the directory containing the colocated .git directory.

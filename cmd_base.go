@@ -10,7 +10,8 @@ import (
 var baseCmd = &cobra.Command{
 	Use:   "base",
 	Short: "Print the base commit for the current PR",
-	Long: `Prints the base commit OID for the current PR.
+	Long: `Prints the base commit OID for the current PR: the merge base of the
+PR head and the base branch, as computed by 'craft get'.
 
 This reads from PR-STATE.txt which is populated by 'craft get'.
 The output can be used with vim-fugitive and vim-gitgutter to set the
