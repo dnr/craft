@@ -2,15 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+
+	"github.com/shurcooL/githubv4"
 )
 
 // ReviewToSend contains all the new comments to send in a review.
 type ReviewToSend struct {
-	NewThreads  []NewThreadInfo
-	Replies     []ReplyInfo
-	Body        string // PR-level comment (at most one)
-	ReviewEvent string // COMMENT, APPROVE, REQUEST_CHANGES, or PENDING (not a real event)
+	NewThreads []NewThreadInfo
+	Replies    []ReplyInfo
+	Body       string // PR-level comment (at most one)
+	Event      githubv4.PullRequestReviewEvent
+	Pending    bool // Leave the review pending instead of submitting it (Event is ignored)
 }
 
 type NewThreadInfo struct {
@@ -18,22 +22,21 @@ type NewThreadInfo struct {
 	Line      int
 	StartLine *int // Start line for multi-line comments (nil for single line)
 	Side      DiffSide
-	Subject   SubjectType
 	Body      string
 }
 
 type ReplyInfo struct {
-	ThreadPath    string
-	ThreadLine    int
-	Body          string
-	ReplyToNodeID string
+	ThreadPath     string
+	ThreadLine     int
+	Body           string
+	FirstCommentID string // Node ID of the first comment in the thread, used to find the thread
 }
 
 // CollectNewComments extracts new comments from a PullRequest into a ReviewToSend.
-// Returns an error if there's more than one new PR-level comment.
+// Returns an error for new comments that can't be sent.
 func CollectNewComments(pr *PullRequest) (*ReviewToSend, error) {
 	review := &ReviewToSend{
-		ReviewEvent: "COMMENT",
+		Event: githubv4.PullRequestReviewEventComment,
 	}
 
 	for _, thread := range pr.ReviewThreads {
@@ -41,39 +44,42 @@ func CollectNewComments(pr *PullRequest) (*ReviewToSend, error) {
 			continue
 		}
 
-		// Check if this is a new thread by looking at the first comment's ID.
-		// Thread IDs (PRRT) aren't round-tripped through serialization, but
-		// comment IDs (PRRC) are, so we use the first comment's ID to distinguish
-		// new threads from existing ones.
+		// Thread IDs aren't round-tripped through serialization, but comment IDs
+		// are, so the first comment's ID distinguishes new threads from existing ones.
 		firstComment := thread.Comments[0]
-		isNewThread := firstComment.ID == ""
-
-		if isNewThread {
-			if !firstComment.IsNew {
-				continue
-			}
-			review.NewThreads = append(review.NewThreads, NewThreadInfo{
-				Path:      thread.Path,
-				Line:      thread.Line,
-				StartLine: thread.StartLine,
-				Side:      thread.DiffSide,
-				Subject:   thread.SubjectType,
-				Body:      firstComment.Body,
-			})
-		} else {
-			// Existing thread - look for new replies
+		if firstComment.ID != "" {
 			for _, c := range thread.Comments {
-				if !c.IsNew {
-					continue
+				if c.IsNew {
+					review.Replies = append(review.Replies, ReplyInfo{
+						ThreadPath:     thread.Path,
+						ThreadLine:     thread.Line,
+						Body:           c.Body,
+						FirstCommentID: firstComment.ID,
+					})
 				}
-				review.Replies = append(review.Replies, ReplyInfo{
-					ThreadPath:    thread.Path,
-					ThreadLine:    thread.Line,
-					Body:          c.Body,
-					ReplyToNodeID: firstComment.ID,
-				})
 			}
+			continue
 		}
+
+		if !firstComment.IsNew {
+			continue
+		}
+		where := fmt.Sprintf("%s:%d", thread.Path, thread.Line)
+		switch {
+		case len(thread.Comments) > 1:
+			return nil, fmt.Errorf("%s: replies to a new comment can't be sent; combine them into one comment", where)
+		case thread.IsOutdated:
+			return nil, fmt.Errorf("%s: new comments in the outdated section can't be sent; move it next to the code", thread.Path)
+		case thread.SubjectType == SubjectTypeFile:
+			return nil, fmt.Errorf("%s: new file-level comments aren't supported", where)
+		}
+		review.NewThreads = append(review.NewThreads, NewThreadInfo{
+			Path:      thread.Path,
+			Line:      thread.Line,
+			StartLine: thread.StartLine,
+			Side:      thread.DiffSide,
+			Body:      firstComment.Body,
+		})
 	}
 
 	// Check for new issue comments (PR-level)
@@ -112,78 +118,90 @@ func (r *ReviewToSend) PrintDryRun() {
 	if r.Body != "" {
 		fmt.Printf("\nPR-level comment:\n  %s\n", r.Body)
 	}
-	fmt.Printf("\nReview event: %s\n", r.ReviewEvent)
+	if r.Pending {
+		fmt.Printf("\nReview left pending\n")
+	} else {
+		fmt.Printf("\nReview event: %s\n", r.Event)
+	}
 }
 
 // ErrPendingReviewExists is returned when there's an existing pending review
 // and new threads need to be created.
-var ErrPendingReviewExists = fmt.Errorf("pending review exists")
+var ErrPendingReviewExists = errors.New("pending review exists")
 
-// Send sends the review to GitHub.
-// If discardPendingReview is true and there's an existing pending review with new threads
-// to add, the existing review will be discarded.
-// If ReviewEvent is "PENDING", the review will not be submitted (left in pending state).
-func (r *ReviewToSend) Send(ctx context.Context, client *GitHubClient, prNodeID, headRefOID string, discardPendingReview bool) error {
-	var reviewID interface{}
-	var err error
+// Send sends the review to GitHub. threadIDs maps comment node IDs to the IDs
+// of the threads containing them, and must cover every reply's FirstCommentID.
+// If discardPendingReview is true and there's an existing pending review with
+// new threads to add, the existing review will be discarded.
+func (r *ReviewToSend) Send(ctx context.Context, client *GitHubClient, prNodeID, headRefOID string, threadIDs map[string]string, discardPendingReview bool) error {
+	// Resolve threads up front so we fail before changing anything
+	replyThreadIDs := make([]string, len(r.Replies))
+	for i, reply := range r.Replies {
+		id, ok := threadIDs[reply.FirstCommentID]
+		if !ok {
+			return fmt.Errorf("thread at %s:%d not found on GitHub (was it deleted?)", reply.ThreadPath, reply.ThreadLine)
+		}
+		replyThreadIDs[i] = id
+	}
 
-	// Check for existing pending review
 	fmt.Print("Getting/creating pending review... ")
 	existingReviewID, hasPending, err := client.getPendingReview(ctx, prNodeID)
 	if err != nil {
 		return fmt.Errorf("checking for pending review: %w", err)
 	}
 
-	if len(r.NewThreads) > 0 {
-		// We have new threads - due to a GitHub bug, we must create them atomically
-		// with the review, not add them to an existing review.
+	var reviewID githubv4.ID
+	switch {
+	case len(r.NewThreads) > 0:
+		// Due to a GitHub bug, new threads must be created atomically with
+		// the review, not added to an existing review.
 		if hasPending {
 			if !discardPendingReview {
 				fmt.Println()
 				return fmt.Errorf("%w: you have an existing pending review; use --discard-pending-review to discard it, or submit/discard it in the GitHub UI first", ErrPendingReviewExists)
 			}
-			// Discard the existing review
 			fmt.Print("discarding existing... ")
 			if err := client.deletePendingReview(ctx, existingReviewID); err != nil {
 				return fmt.Errorf("discarding pending review: %w", err)
 			}
 		}
-		// Create new review with threads
 		reviewID, err = client.startReviewWithThreads(ctx, prNodeID, headRefOID, r.NewThreads)
 		if err != nil {
 			return fmt.Errorf("creating review with threads: %w", err)
 		}
-	} else {
-		// No new threads - just get or create a pending review for replies
-		if hasPending {
-			reviewID = existingReviewID
-		} else {
-			reviewID, err = client.startReviewWithThreads(ctx, prNodeID, headRefOID, nil)
-			if err != nil {
-				return fmt.Errorf("creating review: %w", err)
-			}
+	case hasPending:
+		reviewID = existingReviewID
+	default:
+		reviewID, err = client.startReviewWithThreads(ctx, prNodeID, headRefOID, nil)
+		if err != nil {
+			return fmt.Errorf("creating review: %w", err)
 		}
 	}
 	fmt.Println("done")
 
-	// Add replies
-	for _, reply := range r.Replies {
+	for i, reply := range r.Replies {
 		fmt.Printf("Adding reply in thread %s:%d... ", reply.ThreadPath, reply.ThreadLine)
-		_, err := client.addReviewComment(ctx, reviewID, reply.ReplyToNodeID, reply.Body)
-		if err != nil {
+		if err := client.addReviewThreadReply(ctx, reviewID, replyThreadIDs[i], reply.Body); err != nil {
 			return fmt.Errorf("adding reply: %w", err)
 		}
 		fmt.Println("done")
 	}
 
-	// Submit the review (unless PENDING)
-	if r.ReviewEvent != "PENDING" {
-		fmt.Printf("Submitting review (%s)... ", r.ReviewEvent)
-		if err := client.submitReview(ctx, reviewID, r.ReviewEvent, r.Body); err != nil {
-			return fmt.Errorf("submitting review: %w", err)
+	if r.Pending {
+		if r.Body != "" {
+			fmt.Print("Setting review body... ")
+			if err := client.updateReviewBody(ctx, reviewID, r.Body); err != nil {
+				return fmt.Errorf("setting review body: %w", err)
+			}
+			fmt.Println("done")
 		}
-		fmt.Println("done")
+		return nil
 	}
 
+	fmt.Printf("Submitting review (%s)... ", r.Event)
+	if err := client.submitReview(ctx, reviewID, r.Event, r.Body); err != nil {
+		return fmt.Errorf("submitting review: %w", err)
+	}
+	fmt.Println("done")
 	return nil
 }

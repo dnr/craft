@@ -1,13 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
-	"strings"
 	"testing/fstest"
 )
 
@@ -18,27 +17,24 @@ func (d DirFS) Open(name string) (fs.File, error) {
 	return os.Open(filepath.Join(string(d), name))
 }
 
-func (d DirFS) Root() string { return string(d) }
-
 // SerializeOptions configures serialization behavior.
 type SerializeOptions struct {
-	FS  fs.FS // Filesystem to read/write (use *os.Root or fstest.MapFS)
-	VCS VCS   // Optional: VCS for listing files (required for DirFS in jj alternative workspaces)
+	FS  fs.FS // Filesystem to read/write (DirFS or fstest.MapFS)
+	VCS VCS   // For listing files; required with DirFS
 }
 
-// fsReadFile reads a file from the filesystem.
-func fsReadFile(fsys fs.FS, name string) ([]byte, error) {
-	return fs.ReadFile(fsys, name)
-}
-
-// fsWriteFile writes a file to the filesystem.
+// fsWriteFile writes a file to the filesystem, creating parent directories as needed.
 func fsWriteFile(fsys fs.FS, name string, data []byte) error {
 	switch f := fsys.(type) {
 	case fstest.MapFS:
 		f[name] = &fstest.MapFile{Data: data}
 		return nil
 	case DirFS:
-		return os.WriteFile(filepath.Join(string(f), name), data, 0644)
+		path := filepath.Join(string(f), name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+		return os.WriteFile(path, data, 0644)
 	default:
 		return fmt.Errorf("unsupported filesystem type %T for writing", fsys)
 	}
@@ -57,24 +53,10 @@ func fsListFiles(opts SerializeOptions) ([]string, error) {
 		sort.Strings(files)
 		return files, nil
 	case DirFS:
-		// Use VCS.ListFiles if available (handles jj alternative workspaces)
-		if opts.VCS != nil {
-			return opts.VCS.ListFiles()
+		if opts.VCS == nil {
+			return nil, errors.New("listing files requires a VCS")
 		}
-		// Fallback to git ls-files for backwards compatibility
-		cmd := exec.Command("git", "ls-files")
-		cmd.Dir = string(f)
-		out, err := cmd.Output()
-		if err != nil {
-			return nil, err
-		}
-		var files []string
-		for _, line := range strings.Split(string(out), "\n") {
-			if line != "" {
-				files = append(files, line)
-			}
-		}
-		return files, nil
+		return opts.VCS.ListFiles()
 	default:
 		return nil, fmt.Errorf("unsupported filesystem type %T for listing", opts.FS)
 	}

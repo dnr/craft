@@ -970,3 +970,99 @@ func TestPreservesTrailingNewline(t *testing.T) {
 	assert.True(t, withData[len(withData)-1] == '\n', "should preserve trailing newline")
 	assert.True(t, withoutData[len(withoutData)-1] != '\n', "should preserve no trailing newline")
 }
+
+func TestReserializeIsIdempotent(t *testing.T) {
+	// Re-serializing onto a file that already has craft comments (as craft send
+	// does) must not accumulate outdated section headers.
+	pr := &PullRequest{
+		ID:         "PR_test",
+		HeadRefOID: "abcd1234",
+		ReviewThreads: []ReviewThread{
+			{Path: "a.go", Line: 1, DiffSide: DiffSideRight, Comments: []ReviewComment{{ID: "PRRC_1", Body: "inline"}}},
+			{Path: "a.go", Line: 99, DiffSide: DiffSideRight, Comments: []ReviewComment{{ID: "PRRC_2", Body: "outdated"}}},
+		},
+	}
+	memfs := fstest.MapFS{"a.go": {Data: []byte("package a\n\nfunc f() {}\n")}}
+	opts := SerializeOptions{FS: memfs}
+
+	require.NoError(t, Serialize(pr, opts))
+	once := string(memfs["a.go"].Data)
+	require.NoError(t, Serialize(pr, opts))
+	assert.Equal(t, once, string(memfs["a.go"].Data))
+	assert.Equal(t, 1, strings.Count(once, outdatedCommentsHeader))
+}
+
+func TestDeserializeAnyCommentPrefix(t *testing.T) {
+	// Comments written by an editor whose comment syntax differs from ours
+	// (e.g. vim's 'commentstring') are still found.
+	prState := "───── pr ─ number 1 ─ pr kwDOPgi5ks6k-agY ─ head abc123\n"
+	memfs := fstest.MapFS{
+		prStateFile: {Data: []byte(prState)},
+		"README.md": {Data: []byte("hello\n<!-- ╓───── new\n<!-- ║ md comment\nworld\n")},
+		"notes.txt": {Data: []byte("one\ntwo\n# ╓───── new\n# ║ txt comment\n")},
+		"x.el":      {Data: []byte("(a)\n; ╓───── new\n; ║ lisp comment\n")},
+	}
+
+	pr, err := Deserialize(SerializeOptions{FS: memfs})
+	require.NoError(t, err)
+
+	got := map[string]int{}
+	for _, th := range pr.ReviewThreads {
+		got[th.Comments[0].Body] = th.Line
+	}
+	assert.Equal(t, map[string]int{"md comment": 1, "txt comment": 2, "lisp comment": 1}, got)
+}
+
+func TestDeserializeMarksOutdatedSection(t *testing.T) {
+	prState := "───── pr ─ number 1 ─ pr kwDOPgi5ks6k-agY ─ head abc123\n"
+	memfs := fstest.MapFS{
+		prStateFile: {Data: []byte(prState)},
+		"a.go":      {Data: []byte("a\n// ╓───── new\n// ║ inline\n\n// ━━━━━━━━━ outdated comments\n// ╓───── new\n// ║ in outdated\n")},
+	}
+
+	pr, err := Deserialize(SerializeOptions{FS: memfs})
+	require.NoError(t, err)
+	require.Len(t, pr.ReviewThreads, 2)
+	assert.False(t, pr.ReviewThreads[0].IsOutdated)
+	assert.True(t, pr.ReviewThreads[1].IsOutdated)
+}
+
+func TestPRStateReviewsRoundTrip(t *testing.T) {
+	submitted := time.Date(2025, 1, 16, 9, 0, 0, 0, time.UTC)
+	pr := &PullRequest{
+		ID:         "PR_kwDOPgi5ks6k-agY",
+		Number:     42,
+		HeadRefOID: "abc123",
+		BaseRefOID: "def456",
+		IssueComments: []IssueComment{
+			{ID: "IC_2", Author: Actor{Login: "carol"}, Body: "later comment", CreatedAt: time.Date(2025, 1, 17, 0, 0, 0, 0, time.UTC)},
+		},
+		Reviews: []Review{
+			{ID: "PRR_1", Author: Actor{Login: "bob"}, State: ReviewStateChangesRequested, Body: "Please fix", SubmittedAt: &submitted},
+			{ID: "PRR_2", Author: Actor{Login: "dave"}, State: ReviewStateCommented}, // no body: omitted
+			{ID: "PRR_3", Author: Actor{Login: "erin"}, State: ReviewStateApproved, SubmittedAt: &submitted},
+		},
+	}
+	memfs := fstest.MapFS{}
+	opts := SerializeOptions{FS: memfs}
+	require.NoError(t, Serialize(pr, opts))
+
+	state := string(memfs[prStateFile].Data)
+	assert.Contains(t, state, "@bob ─ at 2025-01-16 09:00 ─ review changes_requested ─ prr 1\nPlease fix\n")
+	assert.NotContains(t, state, "dave")
+	// Chronological: reviews before carol's later comment
+	assert.Less(t, strings.Index(state, "@bob"), strings.Index(state, "@carol"))
+
+	pr2, err := Deserialize(opts)
+	require.NoError(t, err)
+	assert.Equal(t, 42, pr2.Number)
+	assert.Equal(t, "PR_kwDOPgi5ks6k-agY", pr2.ID)
+	assert.Equal(t, "abc123", pr2.HeadRefOID)
+	assert.Equal(t, "def456", pr2.BaseRefOID)
+	require.Len(t, pr2.IssueComments, 1)
+	assert.Equal(t, "later comment", pr2.IssueComments[0].Body)
+	require.Len(t, pr2.Reviews, 2)
+	assert.Equal(t, ReviewStateChangesRequested, pr2.Reviews[0].State)
+	assert.Equal(t, "Please fix", pr2.Reviews[0].Body)
+	assert.Equal(t, "PRR_3", pr2.Reviews[1].ID)
+}

@@ -68,7 +68,7 @@ function! craft#SetupComments()
 endfunction
 
 " Find the end of a craft comment chain (last consecutive craft line)
-function! craft#IsChainEnd(lnum)
+function! craft#ChainEnd(lnum)
   let l:end = a:lnum
   while craft#IsCraftLine(l:end + 1)
     let l:end += 1
@@ -95,7 +95,7 @@ function! craft#Comment() range
   " Check if we're in a craft comment chain
   if craft#IsCraftLine(line('.'))
     " Reply: go to end of chain and add new comment with reply marker
-    let l:insert_after = craft#IsChainEnd(line('.'))
+    let l:insert_after = craft#ChainEnd(line('.'))
     let l:indent = craft#GetIndent(line('.'))
     let l:header = l:indent . l:prefix . ' ' . s:box_reply . '───── new'
   elseif a:firstline != a:lastline

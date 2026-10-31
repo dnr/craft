@@ -3,15 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/shurcooL/githubv4"
-	"github.com/zalando/go-keyring"
 	"golang.org/x/oauth2"
-	"gopkg.in/yaml.v3"
 )
 
 // GitHubClient wraps the GitHub GraphQL client.
@@ -26,57 +24,15 @@ func NewGitHubClient(token string) *GitHubClient {
 	return &GitHubClient{client: githubv4.NewClient(httpClient)}
 }
 
-// getGitHubToken reads the GitHub token from GITHUB_TOKEN env var or gh CLI's keyring.
+// getGitHubToken reads the GitHub token from GITHUB_TOKEN or the gh CLI.
 func getGitHubToken() (string, error) {
-	// Try GITHUB_TOKEN first
 	if token := os.Getenv("GITHUB_TOKEN"); token != "" {
 		return token, nil
 	}
-
-	// TODO: get hostname from git remote config
-	hostname := "github.com"
-
-	// Read gh CLI config to get the username
-	home, err := os.UserHomeDir()
+	token, err := runCmd("", "gh", "auth", "token", "--hostname", "github.com")
 	if err != nil {
-		return "", fmt.Errorf("could not get home directory: %w", err)
+		return "", fmt.Errorf("no GITHUB_TOKEN and could not get token from gh: %w", err)
 	}
-
-	hostsPath := filepath.Join(home, ".config", "gh", "hosts.yml")
-	data, err := os.ReadFile(hostsPath)
-	if err != nil {
-		return "", fmt.Errorf("no GITHUB_TOKEN and could not read gh config: %w", err)
-	}
-
-	var hosts map[string]struct {
-		User       string `yaml:"user"`
-		OAuthToken string `yaml:"oauth_token"`
-	}
-	if err := yaml.Unmarshal(data, &hosts); err != nil {
-		return "", fmt.Errorf("could not parse gh config: %w", err)
-	}
-
-	hostConfig, ok := hosts[hostname]
-	if !ok {
-		return "", fmt.Errorf("no config for %s in gh hosts.yml", hostname)
-	}
-
-	// Try legacy oauth_token field first (older gh versions)
-	if hostConfig.OAuthToken != "" {
-		return hostConfig.OAuthToken, nil
-	}
-
-	// Try keyring (newer gh versions store token in secret storage)
-	if hostConfig.User == "" {
-		return "", fmt.Errorf("no user configured for %s in gh hosts.yml", hostname)
-	}
-
-	service := "gh:" + hostname
-	token, err := keyring.Get(service, hostConfig.User)
-	if err != nil {
-		return "", fmt.Errorf("could not get token from keyring (service=%q, user=%q): %w", service, hostConfig.User, err)
-	}
-
 	return token, nil
 }
 
@@ -85,6 +41,11 @@ func getGitHubToken() (string, error) {
 type gqlPageInfo struct {
 	HasNextPage githubv4.Boolean
 	EndCursor   githubv4.String
+}
+
+type gqlConnection[T any] struct {
+	PageInfo gqlPageInfo
+	Nodes    []T
 }
 
 type gqlActor struct {
@@ -100,9 +61,6 @@ type gqlReviewComment struct {
 	CreatedAt  githubv4.DateTime
 	UpdatedAt  githubv4.DateTime
 	Author     gqlActor
-	ReplyTo    struct {
-		DatabaseID int64
-	}
 }
 
 type gqlReviewThread struct {
@@ -116,10 +74,7 @@ type gqlReviewThread struct {
 	OriginalLine      githubv4.Int
 	OriginalStartLine *githubv4.Int
 	SubjectType       githubv4.String
-	Comments          struct {
-		PageInfo gqlPageInfo
-		Nodes    []gqlReviewComment
-	} `graphql:"comments(first: 100)"`
+	Comments          gqlConnection[gqlReviewComment] `graphql:"comments(first: 100)"`
 }
 
 type gqlIssueComment struct {
@@ -141,6 +96,34 @@ type gqlReview struct {
 	Author      gqlActor
 }
 
+// allNodes returns the nodes of conn plus those of all following pages,
+// fetched with fetchPage.
+func allNodes[T any](conn gqlConnection[T], fetchPage func(cursor githubv4.String) (gqlConnection[T], error)) ([]T, error) {
+	nodes := conn.Nodes
+	for conn.PageInfo.HasNextPage {
+		var err error
+		conn, err = fetchPage(conn.PageInfo.EndCursor)
+		if err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, conn.Nodes...)
+	}
+	return nodes, nil
+}
+
+// withCursor returns a copy of vars with $cursor set.
+func withCursor(vars map[string]any, cursor githubv4.String) map[string]any {
+	vars = maps.Clone(vars)
+	vars["cursor"] = cursor
+	return vars
+}
+
+// idString returns the string form of a node ID.
+func idString(id githubv4.ID) string {
+	s, _ := id.(string)
+	return s
+}
+
 // FetchPullRequest fetches all PR data including review threads, comments, and reviews.
 // Handles pagination for all collections.
 func (c *GitHubClient) FetchPullRequest(ctx context.Context, owner, repo string, number int) (*PullRequest, error) {
@@ -159,23 +142,14 @@ func (c *GitHubClient) FetchPullRequest(ctx context.Context, owner, repo string,
 				BaseRefOid    githubv4.GitObjectID
 				HeadRefOid    githubv4.GitObjectID
 				Author        gqlActor
-				ReviewThreads struct {
-					PageInfo gqlPageInfo
-					Nodes    []gqlReviewThread
-				} `graphql:"reviewThreads(first: 100)"`
-				Comments struct {
-					PageInfo gqlPageInfo
-					Nodes    []gqlIssueComment
-				} `graphql:"comments(first: 100)"`
-				Reviews struct {
-					PageInfo gqlPageInfo
-					Nodes    []gqlReview
-				} `graphql:"reviews(first: 100)"`
+				ReviewThreads gqlConnection[gqlReviewThread] `graphql:"reviewThreads(first: 100)"`
+				Comments      gqlConnection[gqlIssueComment] `graphql:"comments(first: 100)"`
+				Reviews       gqlConnection[gqlReview]       `graphql:"reviews(first: 100)"`
 			} `graphql:"pullRequest(number: $number)"`
 		} `graphql:"repository(owner: $owner, name: $name)"`
 	}
 
-	vars := map[string]interface{}{
+	vars := map[string]any{
 		"owner":  githubv4.String(owner),
 		"name":   githubv4.String(repo),
 		"number": githubv4.Int(number),
@@ -187,41 +161,61 @@ func (c *GitHubClient) FetchPullRequest(ctx context.Context, owner, repo string,
 
 	ghPR := prQuery.Repository.PullRequest
 
-	// Collect all nodes, paginating as needed
-	allThreads := ghPR.ReviewThreads.Nodes
-	allIssueComments := ghPR.Comments.Nodes
-	allReviews := ghPR.Reviews.Nodes
-
-	// Paginate review threads
-	if ghPR.ReviewThreads.PageInfo.HasNextPage {
-		more, err := c.fetchAllReviewThreads(ctx, owner, repo, number, string(ghPR.ReviewThreads.PageInfo.EndCursor))
-		if err != nil {
-			return nil, err
+	// Fetch remaining pages of each collection
+	allThreads, err := allNodes(ghPR.ReviewThreads, func(cursor githubv4.String) (gqlConnection[gqlReviewThread], error) {
+		var q struct {
+			Repository struct {
+				PullRequest struct {
+					ReviewThreads gqlConnection[gqlReviewThread] `graphql:"reviewThreads(first: 100, after: $cursor)"`
+				} `graphql:"pullRequest(number: $number)"`
+			} `graphql:"repository(owner: $owner, name: $name)"`
 		}
-		allThreads = append(allThreads, more...)
+		if err := c.client.Query(ctx, &q, withCursor(vars, cursor)); err != nil {
+			return q.Repository.PullRequest.ReviewThreads, fmt.Errorf("fetching review threads page: %w", err)
+		}
+		return q.Repository.PullRequest.ReviewThreads, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	// Paginate issue comments
-	if ghPR.Comments.PageInfo.HasNextPage {
-		more, err := c.fetchAllIssueComments(ctx, owner, repo, number, string(ghPR.Comments.PageInfo.EndCursor))
-		if err != nil {
-			return nil, err
+	allIssueComments, err := allNodes(ghPR.Comments, func(cursor githubv4.String) (gqlConnection[gqlIssueComment], error) {
+		var q struct {
+			Repository struct {
+				PullRequest struct {
+					Comments gqlConnection[gqlIssueComment] `graphql:"comments(first: 100, after: $cursor)"`
+				} `graphql:"pullRequest(number: $number)"`
+			} `graphql:"repository(owner: $owner, name: $name)"`
 		}
-		allIssueComments = append(allIssueComments, more...)
+		if err := c.client.Query(ctx, &q, withCursor(vars, cursor)); err != nil {
+			return q.Repository.PullRequest.Comments, fmt.Errorf("fetching issue comments page: %w", err)
+		}
+		return q.Repository.PullRequest.Comments, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	// Paginate reviews
-	if ghPR.Reviews.PageInfo.HasNextPage {
-		more, err := c.fetchAllReviews(ctx, owner, repo, number, string(ghPR.Reviews.PageInfo.EndCursor))
-		if err != nil {
-			return nil, err
+	allReviews, err := allNodes(ghPR.Reviews, func(cursor githubv4.String) (gqlConnection[gqlReview], error) {
+		var q struct {
+			Repository struct {
+				PullRequest struct {
+					Reviews gqlConnection[gqlReview] `graphql:"reviews(first: 100, after: $cursor)"`
+				} `graphql:"pullRequest(number: $number)"`
+			} `graphql:"repository(owner: $owner, name: $name)"`
 		}
-		allReviews = append(allReviews, more...)
+		if err := c.client.Query(ctx, &q, withCursor(vars, cursor)); err != nil {
+			return q.Repository.PullRequest.Reviews, fmt.Errorf("fetching reviews page: %w", err)
+		}
+		return q.Repository.PullRequest.Reviews, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// Convert to our model
 	pr := &PullRequest{
-		ID:            string(ghPR.ID.(string)),
+		ID:            idString(ghPR.ID),
 		Number:        int(ghPR.Number),
 		Title:         string(ghPR.Title),
 		Body:          string(ghPR.Body),
@@ -235,7 +229,6 @@ func (c *GitHubClient) FetchPullRequest(ctx context.Context, owner, repo string,
 		Author:        convertActor(ghPR.Author),
 	}
 
-	// Convert review threads (with nested comment pagination)
 	for _, t := range allThreads {
 		thread, err := c.convertReviewThread(ctx, t)
 		if err != nil {
@@ -243,13 +236,9 @@ func (c *GitHubClient) FetchPullRequest(ctx context.Context, owner, repo string,
 		}
 		pr.ReviewThreads = append(pr.ReviewThreads, thread)
 	}
-
-	// Convert issue comments
 	for _, c := range allIssueComments {
 		pr.IssueComments = append(pr.IssueComments, convertIssueComment(c))
 	}
-
-	// Convert reviews
 	for _, r := range allReviews {
 		pr.Reviews = append(pr.Reviews, convertReview(r))
 	}
@@ -257,183 +246,10 @@ func (c *GitHubClient) FetchPullRequest(ctx context.Context, owner, repo string,
 	return pr, nil
 }
 
-// fetchAllReviewThreads paginates through remaining review threads
-func (c *GitHubClient) fetchAllReviewThreads(ctx context.Context, owner, repo string, number int, cursor string) ([]gqlReviewThread, error) {
-	var result []gqlReviewThread
-
-	var query struct {
-		Repository struct {
-			PullRequest struct {
-				ReviewThreads struct {
-					PageInfo gqlPageInfo
-					Nodes    []gqlReviewThread
-				} `graphql:"reviewThreads(first: 100, after: $cursor)"`
-			} `graphql:"pullRequest(number: $number)"`
-		} `graphql:"repository(owner: $owner, name: $name)"`
-	}
-
-	for {
-		vars := map[string]interface{}{
-			"owner":  githubv4.String(owner),
-			"name":   githubv4.String(repo),
-			"number": githubv4.Int(number),
-			"cursor": githubv4.String(cursor),
-		}
-
-		if err := c.client.Query(ctx, &query, vars); err != nil {
-			return nil, fmt.Errorf("fetching review threads page: %w", err)
-		}
-
-		result = append(result, query.Repository.PullRequest.ReviewThreads.Nodes...)
-
-		if !query.Repository.PullRequest.ReviewThreads.PageInfo.HasNextPage {
-			break
-		}
-		cursor = string(query.Repository.PullRequest.ReviewThreads.PageInfo.EndCursor)
-	}
-
-	return result, nil
-}
-
-// FetchPRHead fetches just the current head OID of a PR (lightweight check).
-func (c *GitHubClient) FetchPRHead(ctx context.Context, owner, repo string, number int) (string, error) {
-	var query struct {
-		Repository struct {
-			PullRequest struct {
-				HeadRefOID githubv4.GitObjectID `graphql:"headRefOid"`
-			} `graphql:"pullRequest(number: $number)"`
-		} `graphql:"repository(owner: $owner, name: $name)"`
-	}
-
-	vars := map[string]interface{}{
-		"owner":  githubv4.String(owner),
-		"name":   githubv4.String(repo),
-		"number": githubv4.Int(number),
-	}
-
-	if err := c.client.Query(ctx, &query, vars); err != nil {
-		return "", fmt.Errorf("fetching PR head: %w", err)
-	}
-
-	return string(query.Repository.PullRequest.HeadRefOID), nil
-}
-
-// fetchAllIssueComments paginates through remaining issue comments
-func (c *GitHubClient) fetchAllIssueComments(ctx context.Context, owner, repo string, number int, cursor string) ([]gqlIssueComment, error) {
-	var result []gqlIssueComment
-
-	var query struct {
-		Repository struct {
-			PullRequest struct {
-				Comments struct {
-					PageInfo gqlPageInfo
-					Nodes    []gqlIssueComment
-				} `graphql:"comments(first: 100, after: $cursor)"`
-			} `graphql:"pullRequest(number: $number)"`
-		} `graphql:"repository(owner: $owner, name: $name)"`
-	}
-
-	for {
-		vars := map[string]interface{}{
-			"owner":  githubv4.String(owner),
-			"name":   githubv4.String(repo),
-			"number": githubv4.Int(number),
-			"cursor": githubv4.String(cursor),
-		}
-
-		if err := c.client.Query(ctx, &query, vars); err != nil {
-			return nil, fmt.Errorf("fetching issue comments page: %w", err)
-		}
-
-		result = append(result, query.Repository.PullRequest.Comments.Nodes...)
-
-		if !query.Repository.PullRequest.Comments.PageInfo.HasNextPage {
-			break
-		}
-		cursor = string(query.Repository.PullRequest.Comments.PageInfo.EndCursor)
-	}
-
-	return result, nil
-}
-
-// fetchAllReviews paginates through remaining reviews
-func (c *GitHubClient) fetchAllReviews(ctx context.Context, owner, repo string, number int, cursor string) ([]gqlReview, error) {
-	var result []gqlReview
-
-	var query struct {
-		Repository struct {
-			PullRequest struct {
-				Reviews struct {
-					PageInfo gqlPageInfo
-					Nodes    []gqlReview
-				} `graphql:"reviews(first: 100, after: $cursor)"`
-			} `graphql:"pullRequest(number: $number)"`
-		} `graphql:"repository(owner: $owner, name: $name)"`
-	}
-
-	for {
-		vars := map[string]interface{}{
-			"owner":  githubv4.String(owner),
-			"name":   githubv4.String(repo),
-			"number": githubv4.Int(number),
-			"cursor": githubv4.String(cursor),
-		}
-
-		if err := c.client.Query(ctx, &query, vars); err != nil {
-			return nil, fmt.Errorf("fetching reviews page: %w", err)
-		}
-
-		result = append(result, query.Repository.PullRequest.Reviews.Nodes...)
-
-		if !query.Repository.PullRequest.Reviews.PageInfo.HasNextPage {
-			break
-		}
-		cursor = string(query.Repository.PullRequest.Reviews.PageInfo.EndCursor)
-	}
-
-	return result, nil
-}
-
-// fetchMoreThreadComments fetches additional comments for a thread via node query
-func (c *GitHubClient) fetchMoreThreadComments(ctx context.Context, threadID string, cursor string) ([]gqlReviewComment, error) {
-	var result []gqlReviewComment
-
-	var query struct {
-		Node struct {
-			PullRequestReviewThread struct {
-				Comments struct {
-					PageInfo gqlPageInfo
-					Nodes    []gqlReviewComment
-				} `graphql:"comments(first: 100, after: $cursor)"`
-			} `graphql:"... on PullRequestReviewThread"`
-		} `graphql:"node(id: $id)"`
-	}
-
-	for {
-		vars := map[string]interface{}{
-			"id":     githubv4.ID(threadID),
-			"cursor": githubv4.String(cursor),
-		}
-
-		if err := c.client.Query(ctx, &query, vars); err != nil {
-			return nil, fmt.Errorf("fetching thread comments page: %w", err)
-		}
-
-		result = append(result, query.Node.PullRequestReviewThread.Comments.Nodes...)
-
-		if !query.Node.PullRequestReviewThread.Comments.PageInfo.HasNextPage {
-			break
-		}
-		cursor = string(query.Node.PullRequestReviewThread.Comments.PageInfo.EndCursor)
-	}
-
-	return result, nil
-}
-
 // convertReviewThread converts a GraphQL thread to our model, fetching more comments if needed
 func (c *GitHubClient) convertReviewThread(ctx context.Context, t gqlReviewThread) (ReviewThread, error) {
 	thread := ReviewThread{
-		ID:           string(t.ID.(string)),
+		ID:           idString(t.ID),
 		Path:         string(t.Path),
 		DiffSide:     DiffSide(t.DiffSide),
 		Line:         int(t.Line),
@@ -451,20 +267,27 @@ func (c *GitHubClient) convertReviewThread(ctx context.Context, t gqlReviewThrea
 		thread.OriginalStartLine = &osl
 	}
 
-	// Collect all comments, paginating if needed
-	allComments := t.Comments.Nodes
-	if t.Comments.PageInfo.HasNextPage {
-		more, err := c.fetchMoreThreadComments(ctx, string(t.ID.(string)), string(t.Comments.PageInfo.EndCursor))
-		if err != nil {
-			return thread, err
+	allComments, err := allNodes(t.Comments, func(cursor githubv4.String) (gqlConnection[gqlReviewComment], error) {
+		var q struct {
+			Node struct {
+				PullRequestReviewThread struct {
+					Comments gqlConnection[gqlReviewComment] `graphql:"comments(first: 100, after: $cursor)"`
+				} `graphql:"... on PullRequestReviewThread"`
+			} `graphql:"node(id: $id)"`
 		}
-		allComments = append(allComments, more...)
+		vars := map[string]any{"id": t.ID, "cursor": cursor}
+		if err := c.client.Query(ctx, &q, vars); err != nil {
+			return q.Node.PullRequestReviewThread.Comments, fmt.Errorf("fetching thread comments page: %w", err)
+		}
+		return q.Node.PullRequestReviewThread.Comments, nil
+	})
+	if err != nil {
+		return thread, err
 	}
 
 	for _, c := range allComments {
 		thread.Comments = append(thread.Comments, convertReviewComment(c))
 	}
-
 	return thread, nil
 }
 
@@ -479,24 +302,19 @@ func convertActor(a gqlActor) Actor {
 }
 
 func convertReviewComment(c gqlReviewComment) ReviewComment {
-	comment := ReviewComment{
-		ID:         string(c.ID.(string)),
+	return ReviewComment{
+		ID:         idString(c.ID),
 		DatabaseID: c.DatabaseID,
 		Body:       string(c.Body),
 		CreatedAt:  c.CreatedAt.Time,
 		UpdatedAt:  c.UpdatedAt.Time,
 		Author:     convertActor(c.Author),
 	}
-	if c.ReplyTo.DatabaseID != 0 {
-		rid := fmt.Sprintf("%d", c.ReplyTo.DatabaseID)
-		comment.ReplyToID = &rid
-	}
-	return comment
 }
 
 func convertIssueComment(c gqlIssueComment) IssueComment {
 	return IssueComment{
-		ID:         string(c.ID.(string)),
+		ID:         idString(c.ID),
 		DatabaseID: c.DatabaseID,
 		Body:       string(c.Body),
 		CreatedAt:  c.CreatedAt.Time,
@@ -507,7 +325,7 @@ func convertIssueComment(c gqlIssueComment) IssueComment {
 
 func convertReview(r gqlReview) Review {
 	review := Review{
-		ID:         string(r.ID.(string)),
+		ID:         idString(r.ID),
 		DatabaseID: r.DatabaseID,
 		State:      ReviewState(r.State),
 		Body:       string(r.Body),
@@ -521,30 +339,26 @@ func convertReview(r gqlReview) Review {
 	return review
 }
 
-// addReviewComment adds a reply comment to a pending review.
-func (c *GitHubClient) addReviewComment(ctx context.Context, reviewID githubv4.ID, replyToNodeID, body string) (string, error) {
+// addReviewThreadReply adds a reply to an existing thread as part of a pending review.
+func (c *GitHubClient) addReviewThreadReply(ctx context.Context, reviewID githubv4.ID, threadID, body string) error {
 	var mutation struct {
-		AddPullRequestReviewComment struct {
+		AddPullRequestReviewThreadReply struct {
 			Comment struct {
 				ID githubv4.ID
 			}
-		} `graphql:"addPullRequestReviewComment(input: $input)"`
+		} `graphql:"addPullRequestReviewThreadReply(input: $input)"`
 	}
 
-	bodyVal := githubv4.String(body)
-	replyToID := githubv4.ID(replyToNodeID)
-
-	input := githubv4.AddPullRequestReviewCommentInput{
-		PullRequestReviewID: &reviewID,
-		Body:                &bodyVal,
-		InReplyTo:           &replyToID,
+	input := githubv4.AddPullRequestReviewThreadReplyInput{
+		PullRequestReviewThreadID: githubv4.ID(threadID),
+		Body:                      githubv4.String(body),
+		PullRequestReviewID:       &reviewID,
 	}
 
 	if err := c.client.Mutate(ctx, &mutation, input, nil); err != nil {
-		return "", fmt.Errorf("addPullRequestReviewComment mutation failed: %w", err)
+		return fmt.Errorf("addPullRequestReviewThreadReply mutation failed: %w", err)
 	}
-
-	return string(mutation.AddPullRequestReviewComment.Comment.ID.(string)), nil
+	return nil
 }
 
 // getPendingReview checks if there's an existing pending review.
@@ -562,7 +376,7 @@ func (c *GitHubClient) getPendingReview(ctx context.Context, prNodeID string) (g
 		} `graphql:"node(id: $id)"`
 	}
 
-	vars := map[string]interface{}{
+	vars := map[string]any{
 		"id": githubv4.ID(prNodeID),
 	}
 
@@ -570,10 +384,9 @@ func (c *GitHubClient) getPendingReview(ctx context.Context, prNodeID string) (g
 		return nil, false, fmt.Errorf("checking for pending review: %w", err)
 	}
 
-	if len(query.Node.PullRequest.Reviews.Nodes) > 0 {
-		return query.Node.PullRequest.Reviews.Nodes[0].ID, true, nil
+	if nodes := query.Node.PullRequest.Reviews.Nodes; len(nodes) > 0 {
+		return nodes[0].ID, true, nil
 	}
-
 	return nil, false, nil
 }
 
@@ -613,15 +426,13 @@ func (c *GitHubClient) startReviewWithThreads(ctx context.Context, prNodeID, com
 		CommitOID:     &commit,
 	}
 
-	// Add threads if provided
 	if len(threads) > 0 {
 		draftThreads := make([]*githubv4.DraftPullRequestReviewThread, len(threads))
 		for i, t := range threads {
-			line := githubv4.Int(t.Line)
 			side := githubv4.DiffSide(t.Side)
 			dt := &githubv4.DraftPullRequestReviewThread{
 				Path: githubv4.String(t.Path),
-				Line: line,
+				Line: githubv4.Int(t.Line),
 				Body: githubv4.String(t.Body),
 				Side: &side,
 			}
@@ -641,9 +452,27 @@ func (c *GitHubClient) startReviewWithThreads(ctx context.Context, prNodeID, com
 	return mutation.AddPullRequestReview.PullRequestReview.ID, nil
 }
 
-// submitReview submits a pending review with the given event type (COMMENT, APPROVE, REQUEST_CHANGES).
+// updateReviewBody sets the body of a pending review.
+func (c *GitHubClient) updateReviewBody(ctx context.Context, reviewID githubv4.ID, body string) error {
+	var mutation struct {
+		UpdatePullRequestReview struct {
+			PullRequestReview struct {
+				ID githubv4.ID
+			}
+		} `graphql:"updatePullRequestReview(input: $input)"`
+	}
+
+	input := githubv4.UpdatePullRequestReviewInput{
+		PullRequestReviewID: reviewID,
+		Body:                githubv4.String(body),
+	}
+
+	return c.client.Mutate(ctx, &mutation, input, nil)
+}
+
+// submitReview submits a pending review with the given event type.
 // The body is optional and becomes the top-level review comment.
-func (c *GitHubClient) submitReview(ctx context.Context, reviewID githubv4.ID, eventType, body string) error {
+func (c *GitHubClient) submitReview(ctx context.Context, reviewID githubv4.ID, event githubv4.PullRequestReviewEvent, body string) error {
 	var mutation struct {
 		SubmitPullRequestReview struct {
 			PullRequestReview struct {
@@ -651,8 +480,6 @@ func (c *GitHubClient) submitReview(ctx context.Context, reviewID githubv4.ID, e
 			}
 		} `graphql:"submitPullRequestReview(input: $input)"`
 	}
-
-	event := githubv4.PullRequestReviewEvent(eventType)
 
 	input := githubv4.SubmitPullRequestReviewInput{
 		PullRequestReviewID: &reviewID,
@@ -700,27 +527,21 @@ func getGitHubClientAndRepo(vcs VCS, remote string) (*GitHubClient, string, stri
 
 // ParseGitHubRemote extracts owner and repo from a GitHub remote URL.
 func ParseGitHubRemote(url string) (owner, repo string, err error) {
-	// Handle SSH format: git@github.com:owner/repo.git
-	if strings.HasPrefix(url, "git@github.com:") {
-		path := strings.TrimPrefix(url, "git@github.com:")
-		path = strings.TrimSuffix(path, ".git")
-		parts := strings.Split(path, "/")
-		if len(parts) != 2 {
-			return "", "", fmt.Errorf("invalid GitHub SSH URL: %s", url)
+	var path string
+	found := false
+	for _, prefix := range []string{"git@github.com:", "ssh://git@github.com/", "https://github.com/"} {
+		if path, found = strings.CutPrefix(url, prefix); found {
+			break
 		}
-		return parts[0], parts[1], nil
+	}
+	if !found {
+		return "", "", fmt.Errorf("not a GitHub URL: %s", url)
 	}
 
-	// Handle HTTPS format: https://github.com/owner/repo.git
-	if strings.HasPrefix(url, "https://github.com/") {
-		path := strings.TrimPrefix(url, "https://github.com/")
-		path = strings.TrimSuffix(path, ".git")
-		parts := strings.Split(path, "/")
-		if len(parts) != 2 {
-			return "", "", fmt.Errorf("invalid GitHub HTTPS URL: %s", url)
-		}
-		return parts[0], parts[1], nil
+	path = strings.TrimSuffix(strings.TrimSuffix(path, "/"), ".git")
+	owner, repo, ok := strings.Cut(path, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return "", "", fmt.Errorf("invalid GitHub URL: %s", url)
 	}
-
-	return "", "", fmt.Errorf("not a GitHub URL: %s", url)
+	return owner, repo, nil
 }

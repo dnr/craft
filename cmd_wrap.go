@@ -28,6 +28,7 @@ var flagWrapWidth int
 
 func init() {
 	wrapCmd.Flags().IntVarP(&flagWrapWidth, "width", "w", 80, "Line width for wrapping")
+	rootCmd.AddCommand(wrapCmd, unwrapCmd)
 }
 
 func runWrap(cmd *cobra.Command, args []string) error {

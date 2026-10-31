@@ -43,11 +43,8 @@ type ReviewComment struct {
 	Body       string    `json:"body"`
 	CreatedAt  time.Time `json:"createdAt"`
 	UpdatedAt  time.Time `json:"updatedAt"`
-	ReplyToID  *string   `json:"replyToId,omitempty"` // Parent comment ID (for replies within thread)
 
-	// For tracking local changes
-	IsNew      bool `json:"isNew,omitempty"`      // Created locally, not yet pushed
-	IsModified bool `json:"isModified,omitempty"` // Edited locally
+	IsNew bool `json:"isNew,omitempty"` // Created locally, not yet pushed
 }
 
 // ReviewThread is a thread of comments on a specific code location.
@@ -59,7 +56,7 @@ type ReviewThread struct {
 	StartLine         *int            `json:"startLine"`         // Start line for ranges (nil if single line)
 	OriginalLine      int             `json:"originalLine"`      // Original line (before PR changes)
 	OriginalStartLine *int            `json:"originalStartLine"` // Original start line for ranges
-	IsOutdated        bool            `json:"isOutdated"`
+	IsOutdated        bool            `json:"isOutdated"`        // On GitHub; after deserializing, whether it's in the outdated section
 	IsResolved        bool            `json:"isResolved"`
 	SubjectType       SubjectType     `json:"subjectType"`
 	Comments          []ReviewComment `json:"comments"`
@@ -74,8 +71,7 @@ type IssueComment struct {
 	CreatedAt  time.Time `json:"createdAt"`
 	UpdatedAt  time.Time `json:"updatedAt"`
 
-	IsNew      bool `json:"isNew,omitempty"`
-	IsModified bool `json:"isModified,omitempty"`
+	IsNew bool `json:"isNew,omitempty"`
 }
 
 // Review is a formal review submission.
@@ -115,4 +111,15 @@ type PullRequest struct {
 
 	// Sync metadata
 	LastFetchedAt time.Time `json:"lastFetchedAt"`
+}
+
+// ThreadIDsByComment maps each review comment's node ID to its thread's node ID.
+func (pr *PullRequest) ThreadIDsByComment() map[string]string {
+	ids := make(map[string]string)
+	for _, t := range pr.ReviewThreads {
+		for _, c := range t.Comments {
+			ids[c.ID] = t.ID
+		}
+	}
+	return ids
 }

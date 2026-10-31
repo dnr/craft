@@ -57,7 +57,7 @@
       - `ReviewComment` - a single comment within a thread
       - `IssueComment` - general PR comment (not attached to code)
       - `Review` - a formal review submission (PENDING, COMMENTED, APPROVED, CHANGES_REQUESTED)
-      - Comments have `IsNew` and `IsModified` flags for tracking local changes
+      - Comments have an `IsNew` flag for tracking local changes
   - **Comment format**:
     - All craft data is embedded in code comments
     - Use only line comments to keep things simple for now
@@ -71,10 +71,7 @@
     - See "Comment Header Format" below for the header format
   - **Authentication**:
     - First check `GITHUB_TOKEN` env var
-    - Otherwise read `~/.config/gh/hosts.yml` to get username, then use
-      `github.com/zalando/go-keyring` to read token from system keyring
-      (service=`gh:github.com`, user=username from hosts.yml)
-    - Older gh versions stored `oauth_token` directly in hosts.yml (still supported)
+    - Otherwise run `gh auth token`
   - **Configuration**:
     - Use git config `craft.remoteName` to specify remote (defaults to "origin")
     - Get the GH repo from the git remote config
@@ -90,7 +87,7 @@
     - use this in addition to the graphql api reference to see how actual
       working code uses it
 
-- **GraphQL API notes** (see `github.go`, `debugsend.go`):
+- **GraphQL API notes** (see `github.go`, `review.go`):
   - **Fetching PR data**:
     - Single query gets PR metadata + first page of reviewThreads, comments, reviews
     - All connections use cursor-based pagination (`first: 100, after: $cursor`)
@@ -102,7 +99,9 @@
     - All comments must be part of a review (pending or submitted)
     - Flow: `addPullRequestReview` → add comments → `submitPullRequestReview`
     - `addPullRequestReviewThread`: creates new thread, takes `pullRequestReviewId`
-    - `addPullRequestReviewComment`: replies to existing comment, requires `pullRequestReviewId` and `inReplyTo` (node ID, not database ID)
+    - `addPullRequestReviewThreadReply`: replies to an existing thread, takes the thread's node ID and `pullRequestReviewId`
+      - Thread IDs aren't stored in the files; `craft send` looks them up by first comment ID from a fresh fetch
+      - (`addPullRequestReviewComment` with `inReplyTo` also works but is deprecated)
     - `submitPullRequestReview`: takes `event` = COMMENT, APPROVE, or REQUEST_CHANGES
     - Check for existing pending review before creating new one (user can only have one)
   - **Gotchas**:

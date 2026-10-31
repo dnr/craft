@@ -20,15 +20,3 @@ func main() {
 		os.Exit(1)
 	}
 }
-
-func init() {
-	rootCmd.AddCommand(getCmd)
-	rootCmd.AddCommand(sendCmd)
-	rootCmd.AddCommand(wrapCmd)
-	rootCmd.AddCommand(unwrapCmd)
-	rootCmd.AddCommand(debugFetchCmd)
-	rootCmd.AddCommand(debugCommentCmd)
-	rootCmd.AddCommand(debugSendCmd)
-	rootCmd.AddCommand(debugSerializeCmd)
-	rootCmd.AddCommand(debugDeserializeCmd)
-}

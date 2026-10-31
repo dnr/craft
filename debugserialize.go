@@ -43,6 +43,7 @@ func init() {
 	debugDeserializeCmd.Flags().StringVar(&flagSerializeWorkdir, "workdir", "", "Working directory (repo root)")
 	debugDeserializeCmd.Flags().StringVar(&flagSerializeOutput, "output", "", "Output JSON file (default: stdout)")
 	debugDeserializeCmd.MarkFlagRequired("workdir")
+	rootCmd.AddCommand(debugSerializeCmd, debugDeserializeCmd)
 }
 
 func runDebugSerialize(cmd *cobra.Command, args []string) error {
@@ -57,8 +58,10 @@ func runDebugSerialize(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("parsing input JSON: %w", err)
 	}
 
-	// Detect VCS for the workdir
-	vcs, _ := DetectVCS(flagSerializeWorkdir)
+	vcs, err := DetectVCS(flagSerializeWorkdir)
+	if err != nil {
+		return err
+	}
 
 	// Serialize to files
 	opts := SerializeOptions{
@@ -74,8 +77,10 @@ func runDebugSerialize(cmd *cobra.Command, args []string) error {
 }
 
 func runDebugDeserialize(cmd *cobra.Command, args []string) error {
-	// Detect VCS for the workdir
-	vcs, _ := DetectVCS(flagSerializeWorkdir)
+	vcs, err := DetectVCS(flagSerializeWorkdir)
+	if err != nil {
+		return err
+	}
 
 	opts := SerializeOptions{
 		FS:  DirFS(flagSerializeWorkdir),

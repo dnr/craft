@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -47,11 +48,8 @@ type VCS interface {
 	// GetConfigValue returns a git/jj config value
 	GetConfigValue(key string) (string, error)
 
-	// GetModifiedFiles returns files modified between commit and HEAD/current
+	// GetModifiedFiles returns files that differ between commit and the working copy
 	GetModifiedFiles(commit string) ([]string, error)
-
-	// GetFileDiff returns unified diff for a file between commit and HEAD/current
-	GetFileDiff(commit, path string) (string, error)
 
 	// GetFileAtCommit returns file content at a specific commit
 	GetFileAtCommit(commit, path string) (string, error)
@@ -60,22 +58,59 @@ type VCS interface {
 	ListFiles() ([]string, error)
 }
 
-// DetectVCS detects whether the current directory is a git or jj repo.
+// DetectVCS detects whether dir is inside a git or jj repo.
 func DetectVCS(dir string) (VCS, error) {
 	// Check for jj first (it can colocate with git)
-	if _, err := os.Stat(filepath.Join(dir, ".jj")); err == nil {
-		return &JJRepo{root: dir}, nil
+	if root, err := runCmd(dir, "jj", "root", "--ignore-working-copy"); err == nil {
+		return &JJRepo{root: root}, nil
 	}
+	if root, err := runCmd(dir, "git", "rev-parse", "--show-toplevel"); err == nil {
+		return &GitRepo{root: root}, nil
+	}
+	return nil, fmt.Errorf("not a git or jj repository")
+}
 
-	// Check for git
-	cmd := exec.Command("git", "rev-parse", "--show-toplevel")
+// runCmdRaw runs a command in dir and returns its stdout unmodified.
+func runCmdRaw(dir, name string, args ...string) (string, error) {
+	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
 	out, err := cmd.Output()
-	if err == nil {
-		return &GitRepo{root: strings.TrimSpace(string(out))}, nil
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return "", fmt.Errorf("%s %s: %s", name, strings.Join(args, " "), strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return "", err
 	}
+	return string(out), nil
+}
 
-	return nil, fmt.Errorf("not a git or jj repository")
+// runCmd runs a command in dir and returns its stdout with surrounding whitespace trimmed.
+func runCmd(dir, name string, args ...string) (string, error) {
+	out, err := runCmdRaw(dir, name, args...)
+	return strings.TrimSpace(out), err
+}
+
+// runCmdPassthrough runs a command in dir with stdout/stderr going to the terminal.
+func runCmdPassthrough(dir, name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+// splitLines splits command output into lines, returning nil for empty output.
+func splitLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "\n")
+}
+
+// remoteTrackingRefspec returns a refspec that fetches branch into its remote-tracking ref.
+func remoteTrackingRefspec(remote, branch string) string {
+	return fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", branch, remote, branch)
 }
 
 // GitRepo implements VCS for git repositories.
@@ -87,24 +122,11 @@ func (g *GitRepo) Name() string { return "git" }
 func (g *GitRepo) Root() string { return g.root }
 
 func (g *GitRepo) run(args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = g.root
-	out, err := cmd.Output()
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), string(exitErr.Stderr))
-		}
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
+	return runCmd(g.root, "git", args...)
 }
 
-func (g *GitRepo) runNoOutput(args ...string) error {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = g.root
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+func (g *GitRepo) runPassthrough(args ...string) error {
+	return runCmdPassthrough(g.root, "git", args...)
 }
 
 func (g *GitRepo) HasUncommittedChanges() (bool, error) {
@@ -116,14 +138,12 @@ func (g *GitRepo) HasUncommittedChanges() (bool, error) {
 }
 
 func (g *GitRepo) FetchPRBranch(remote string, prNumber int) error {
-	// Fetch the PR head ref
 	refspec := fmt.Sprintf("refs/pull/%d/head", prNumber)
-	return g.runNoOutput("fetch", remote, refspec)
+	return g.runPassthrough("fetch", remote, refspec)
 }
 
 func (g *GitRepo) FetchBaseBranch(remote, branch string) error {
-	refspec := fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", branch, remote, branch)
-	return g.runNoOutput("fetch", remote, refspec)
+	return g.runPassthrough("fetch", remote, remoteTrackingRefspec(remote, branch))
 }
 
 func (g *GitRepo) ForkPoint(commit, remote, branch string) (string, error) {
@@ -132,16 +152,15 @@ func (g *GitRepo) ForkPoint(commit, remote, branch string) (string, error) {
 
 func (g *GitRepo) CreateAndSwitchBranch(prNumber int, commitOID string) error {
 	branchName := fmt.Sprintf("pr-%d", prNumber)
-	return g.runNoOutput("switch", "-C", branchName, commitOID)
+	return g.runPassthrough("switch", "-C", branchName, commitOID)
 }
 
 func (g *GitRepo) Commit(message string) error {
-	// Stage all changes
-	if err := g.runNoOutput("add", "-A"); err != nil {
+	if err := g.runPassthrough("add", "-A"); err != nil {
 		return err
 	}
-	// Commit (allow empty in case nothing changed)
-	return g.runNoOutput("commit", "--allow-empty", "-m", message)
+	// Allow empty in case nothing changed
+	return g.runPassthrough("commit", "--allow-empty", "-m", message)
 }
 
 func (g *GitRepo) GetRemoteURL(remote string) (string, error) {
@@ -157,33 +176,18 @@ func (g *GitRepo) GetConfigValue(key string) (string, error) {
 }
 
 func (g *GitRepo) GetModifiedFiles(commit string) ([]string, error) {
-	out, err := g.run("diff", "--name-only", commit, "HEAD")
-	if err != nil {
-		return nil, err
-	}
-	if out == "" {
-		return nil, nil
-	}
-	return strings.Split(out, "\n"), nil
-}
-
-func (g *GitRepo) GetFileDiff(commit, path string) (string, error) {
-	return g.run("diff", "-U0", "-w", commit, "HEAD", "--", path)
+	// No second commit: compare against the working tree, including uncommitted edits
+	out, err := g.run("diff", "--name-only", commit)
+	return splitLines(out), err
 }
 
 func (g *GitRepo) GetFileAtCommit(commit, path string) (string, error) {
-	return g.run("show", commit+":"+path)
+	return runCmdRaw(g.root, "git", "show", commit+":"+path)
 }
 
 func (g *GitRepo) ListFiles() ([]string, error) {
 	out, err := g.run("ls-files")
-	if err != nil {
-		return nil, err
-	}
-	if out == "" {
-		return nil, nil
-	}
-	return strings.Split(out, "\n"), nil
+	return splitLines(out), err
 }
 
 // JJRepo implements VCS for jj repositories.
@@ -195,56 +199,29 @@ func (j *JJRepo) Name() string { return "jj" }
 func (j *JJRepo) Root() string { return j.root }
 
 func (j *JJRepo) run(args ...string) (string, error) {
-	cmd := exec.Command("jj", args...)
-	cmd.Dir = j.root
-	out, err := cmd.Output()
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return "", fmt.Errorf("jj %s: %s", strings.Join(args, " "), string(exitErr.Stderr))
-		}
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
+	return runCmd(j.root, "jj", args...)
 }
 
-func (j *JJRepo) runNoOutput(args ...string) error {
-	cmd := exec.Command("jj", args...)
-	cmd.Dir = j.root
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+func (j *JJRepo) runPassthrough(args ...string) error {
+	return runCmdPassthrough(j.root, "jj", args...)
 }
 
-// runGit runs a git command in the default workspace (where .git lives).
+// runGitPassthrough runs a git command in the default workspace (where .git lives).
 // This handles alternative jj workspaces that don't have a colocated .git.
+func (j *JJRepo) runGitPassthrough(args ...string) error {
+	gitWorkdir, err := j.findGitWorkdir()
+	if err != nil {
+		return fmt.Errorf("finding git workdir: %w", err)
+	}
+	return runCmdPassthrough(gitWorkdir, "git", args...)
+}
+
 func (j *JJRepo) runGit(args ...string) (string, error) {
 	gitWorkdir, err := j.findGitWorkdir()
 	if err != nil {
 		return "", fmt.Errorf("finding git workdir: %w", err)
 	}
-	cmd := exec.Command("git", args...)
-	cmd.Dir = gitWorkdir
-	out, err := cmd.Output()
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), string(exitErr.Stderr))
-		}
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
-// runGitNoOutput runs a git command in the default workspace with stdout/stderr visible.
-func (j *JJRepo) runGitNoOutput(args ...string) error {
-	gitWorkdir, err := j.findGitWorkdir()
-	if err != nil {
-		return fmt.Errorf("finding git workdir: %w", err)
-	}
-	cmd := exec.Command("git", args...)
-	cmd.Dir = gitWorkdir
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return runCmd(gitWorkdir, "git", args...)
 }
 
 func (j *JJRepo) HasUncommittedChanges() (bool, error) {
@@ -252,20 +229,20 @@ func (j *JJRepo) HasUncommittedChanges() (bool, error) {
 	return false, nil
 }
 
-func (j *JJRepo) FetchPRBranch(remote string, prNumber int) error {
-	refspec := fmt.Sprintf("refs/pull/%d/head:pr-%d", prNumber, prNumber)
-	if err := j.runGitNoOutput("fetch", "--force", remote, refspec); err != nil {
+// fetchAndImport fetches refspec from remote via git, then imports the refs into jj.
+func (j *JJRepo) fetchAndImport(remote, refspec string) error {
+	if err := j.runGitPassthrough("fetch", remote, refspec); err != nil {
 		return err
 	}
-	return j.runNoOutput("git", "import")
+	return j.runPassthrough("git", "import")
+}
+
+func (j *JJRepo) FetchPRBranch(remote string, prNumber int) error {
+	return j.fetchAndImport(remote, fmt.Sprintf("+refs/pull/%d/head:pr-%d", prNumber, prNumber))
 }
 
 func (j *JJRepo) FetchBaseBranch(remote, branch string) error {
-	refspec := fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", branch, remote, branch)
-	if err := j.runGitNoOutput("fetch", remote, refspec); err != nil {
-		return err
-	}
-	return j.runNoOutput("git", "import")
+	return j.fetchAndImport(remote, remoteTrackingRefspec(remote, branch))
 }
 
 func (j *JJRepo) ForkPoint(commit, remote, branch string) (string, error) {
@@ -295,14 +272,11 @@ func (j *JJRepo) findGitWorkdir() (string, error) {
 	}
 
 	repoPath := strings.TrimSpace(string(content))
-	// Strip the .jj/repo suffix to get the workspace root
-	if !strings.HasSuffix(repoPath, filepath.Join(".jj", "repo")) {
+	gitBase, ok := strings.CutSuffix(repoPath, filepath.Join(".jj", "repo"))
+	if !ok {
 		return "", fmt.Errorf("unexpected repo path format: %s", repoPath)
 	}
-	gitBase := strings.TrimSuffix(repoPath, filepath.Join(".jj", "repo"))
-	gitBase = strings.TrimRight(gitBase, "/")
-	// fmt.Println("Alternative workspace, using git directory at", gitBase)
-	return gitBase, nil
+	return strings.TrimRight(gitBase, "/"), nil
 }
 
 func (j *JJRepo) CreateAndSwitchBranch(prNumber int, commitOID string) error {
@@ -310,16 +284,14 @@ func (j *JJRepo) CreateAndSwitchBranch(prNumber int, commitOID string) error {
 
 	// Set or move the bookmark to the new change
 	// First try to move existing bookmark, if that fails, create it
-	if err := j.runNoOutput("bookmark", "set", "--allow-backwards", "-r", commitOID, bookmarkName); err != nil {
-		// Bookmark might not exist, try create
-		err = j.runNoOutput("bookmark", "create", "-r", commitOID, bookmarkName)
-		if err != nil {
+	if err := j.runPassthrough("bookmark", "set", "--allow-backwards", "-r", commitOID, bookmarkName); err != nil {
+		if err := j.runPassthrough("bookmark", "create", "-r", commitOID, bookmarkName); err != nil {
 			return err
 		}
 	}
 
 	// Create a new change at the commit
-	if err := j.runNoOutput("new", "-m", "craft: pending review", commitOID); err != nil {
+	if err := j.runPassthrough("new", "-m", "craft: pending review", commitOID); err != nil {
 		return err
 	}
 
@@ -333,12 +305,11 @@ func (j *JJRepo) CreateAndSwitchBranch(prNumber int, commitOID string) error {
 }
 
 func (j *JJRepo) Commit(message string) error {
-	// In jj, we describe the current change and then create a new one
-	if err := j.runNoOutput("describe", "-m", message); err != nil {
+	// In jj, we describe the current change and then create a new one on top
+	if err := j.runPassthrough("describe", "-m", message); err != nil {
 		return err
 	}
-	// Create a new empty change on top
-	return j.runNoOutput("new")
+	return j.runPassthrough("new")
 }
 
 func (j *JJRepo) GetRemoteURL(remote string) (string, error) {
@@ -352,53 +323,26 @@ func (j *JJRepo) GetCurrentBranch() (string, error) {
 }
 
 func (j *JJRepo) GetConfigValue(key string) (string, error) {
-	// Try jj config first, fall back to git config
-	out, err := j.run("config", "get", key)
-	if err == nil {
+	// Try jj config first, fall back to git config for things like craft.remoteName
+	if out, err := j.run("config", "get", key); err == nil {
 		return out, nil
 	}
-	// Fall back to git config for things like craft.remoteName
 	return j.runGit("config", "--get", key)
 }
 
 func (j *JJRepo) GetModifiedFiles(commit string) ([]string, error) {
-	out, err := j.run("diff", "--summary", "--from", commit, "--to", "@")
-	if err != nil {
-		return nil, err
-	}
-	if out == "" {
-		return nil, nil
-	}
-	// jj diff --summary format: "M path" or "A path" etc.
-	var files []string
-	for _, line := range strings.Split(out, "\n") {
-		parts := strings.SplitN(line, " ", 2)
-		if len(parts) == 2 {
-			files = append(files, parts[1])
-		}
-	}
-	return files, nil
-}
-
-func (j *JJRepo) GetFileDiff(commit, path string) (string, error) {
-	return j.run("diff", "--git", "--context", "0", "-w", "--from", commit, "--to", "@", path)
+	out, err := j.run("diff", "--name-only", "--from", commit, "--to", "@")
+	return splitLines(out), err
 }
 
 func (j *JJRepo) GetFileAtCommit(commit, path string) (string, error) {
-	return j.run("file", "show", "-r", commit, path)
+	return runCmdRaw(j.root, "jj", "file", "show", "-r", commit, path)
 }
 
 func (j *JJRepo) ListFiles() ([]string, error) {
 	out, err := j.run("file", "list")
-	if err != nil {
-		return nil, err
-	}
-	if out == "" {
-		return nil, nil
-	}
-	return strings.Split(out, "\n"), nil
+	return splitLines(out), err
 }
-
 
 // prNumberFromBranch returns the PR number from the current pr-N branch.
 func prNumberFromBranch(vcs VCS) (int, error) {
@@ -406,12 +350,21 @@ func prNumberFromBranch(vcs VCS) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("getting current branch: %w", err)
 	}
-	if !strings.HasPrefix(branch, "pr-") {
+	numStr, ok := strings.CutPrefix(branch, "pr-")
+	if !ok {
 		return 0, fmt.Errorf("not on a pr-N branch (current: %s)", branch)
 	}
-	n, err := strconv.Atoi(strings.TrimPrefix(branch, "pr-"))
+	n, err := strconv.Atoi(numStr)
 	if err != nil {
 		return 0, fmt.Errorf("invalid branch name: %s", branch)
 	}
 	return n, nil
+}
+
+// shortOID abbreviates a commit ID for display.
+func shortOID(oid string) string {
+	if len(oid) > 12 {
+		return oid[:12]
+	}
+	return oid
 }

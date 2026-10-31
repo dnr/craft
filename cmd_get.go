@@ -31,6 +31,7 @@ var (
 func init() {
 	getCmd.Flags().StringVar(&flagGetRemote, "remote", "", "Git remote name (default: from config or 'origin')")
 	getCmd.Flags().BoolVar(&flagGetForce, "force", false, "Force refresh even with uncommitted changes")
+	rootCmd.AddCommand(getCmd)
 }
 
 func runGet(cmd *cobra.Command, args []string) error {
@@ -71,7 +72,7 @@ func runGet(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("checking for uncommitted changes: %w", err)
 		}
 		if hasChanges {
-			return fmt.Errorf("uncommitted changes detected; use --force to discard or commit/send first")
+			return fmt.Errorf("uncommitted changes detected; commit/send first, or use --force to proceed anyway")
 		}
 	}
 
@@ -83,7 +84,7 @@ func runGet(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Println("done")
 	fmt.Printf("PR: %s\n", pr.Title)
-	fmt.Printf("Head: %s (%s)\n", pr.HeadRefName, pr.HeadRefOID[:12])
+	fmt.Printf("Head: %s (%s)\n", pr.HeadRefName, shortOID(pr.HeadRefOID))
 
 	// Fetch the PR branch from remote
 	fmt.Print("Fetching PR branch... ")
@@ -100,7 +101,7 @@ func runGet(cmd *cobra.Command, args []string) error {
 		fmt.Printf("failed, using GitHub's base %s: %v\n", pr.BaseRefOID, err)
 	} else {
 		pr.BaseRefOID = base
-		fmt.Printf("done, base %s\n", base[:12])
+		fmt.Printf("done, base %s\n", shortOID(base))
 	}
 
 	// Create/switch to local branch
@@ -142,7 +143,7 @@ func fetchForkPoint(vcs VCS, remote string, pr *PullRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(base) < 12 {
+	if base == "" {
 		return "", fmt.Errorf("no common ancestor found")
 	}
 	return base, nil

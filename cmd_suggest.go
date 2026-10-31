@@ -4,10 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strings"
 
+	"github.com/pmezard/go-difflib/difflib"
 	"github.com/spf13/cobra"
 )
 
@@ -16,20 +15,19 @@ var suggestCmd = &cobra.Command{
 	Short: "Convert code edits to suggestion comments",
 	Long: `Converts direct code edits into craft suggestion comments.
 
-This command compares your current changes against the PR head commit
-and converts code modifications into GitHub suggestion comments.
+This compares your working copy (ignoring craft comments) against the PR head
+commit, turns each difference into a comment, and restores the original code:
+
+- Changed or deleted lines become suggestion blocks
+- Added lines that are all code comments become regular craft comments
+- Other added lines become a suggestion on the line above them
+- Existing craft comments are kept as they are
 
 The workflow is:
 1. Make direct edits to the code (as if you were the author)
 2. Run 'craft suggest' to convert those edits to suggestion comments
 3. Review the generated suggestions
 4. Run 'craft send' to post the suggestions to GitHub
-
-Changes are classified as:
-- Code modifications: suggestion blocks
-- Added code comments: regular craft comments
-- Pure code additions: skipped (warning shown)
-- Lines with craft box chars: skipped (already comments)
 
 Examples:
   craft suggest            Convert edits and commit
@@ -38,37 +36,19 @@ Examples:
 	Args: cobra.NoArgs,
 }
 
-var (
-	flagSuggestDryRun bool
-)
+var flagSuggestDryRun bool
 
 func init() {
 	suggestCmd.Flags().BoolVar(&flagSuggestDryRun, "dry-run", false, "Show what would be done without modifying files")
 	rootCmd.AddCommand(suggestCmd)
 }
 
-// HunkClassification describes what to do with a hunk.
-type HunkClassification int
-
-const (
-	HunkCraftComment HunkClassification = iota // Already craft comment, preserve as-is
-	HunkSuggestion                             // Code change -> suggestion
-	HunkCodeComment                            // Added code comment -> craft comment
-	HunkWarnPureAdd                            // Pure code addition, warn and skip
-	HunkWarnMixed                              // Mixed craft comments and code changes, warn and skip
-)
-
-// Hunk represents a parsed diff hunk.
-type Hunk struct {
-	OldStart, OldCount int      // Line range in old file
-	NewStart, NewCount int      // Line range in new file
-	OldLines, NewLines []string // Lines removed/added (without -/+ prefix)
-
-	Classification HunkClassification // Set by classifyHunk
+type suggestStats struct {
+	suggestions int
+	comments    int
 }
 
 func runSuggest(cmd *cobra.Command, args []string) error {
-	// Detect VCS
 	vcs, err := DetectVCS(".")
 	if err != nil {
 		return err
@@ -81,62 +61,37 @@ func runSuggest(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("reading PR state: %w", err)
 	}
-
 	if pr.HeadRefOID == "" {
 		return fmt.Errorf("no head commit in PR-STATE.txt, run 'craft get' first")
 	}
-	fmt.Printf("PR head: %s\n", pr.HeadRefOID[:12])
+	fmt.Printf("PR head: %s\n", shortOID(pr.HeadRefOID))
 
-	// Get list of modified files (comparing PR head to current working tree)
 	files, err := vcs.GetModifiedFiles(pr.HeadRefOID)
 	if err != nil {
 		return fmt.Errorf("getting modified files: %w", err)
 	}
 
-	if len(files) == 0 {
-		fmt.Println("No modified files found.")
-		return nil
-	}
-	fmt.Printf("Modified files: %d\n", len(files))
-
-	// Process each file
-	var stats struct {
-		suggestions   int
-		craftComments int
-		warnings      int
-	}
-
-	root := vcs.Root()
-
+	var total suggestStats
 	for _, path := range files {
-		// Skip PR-STATE.txt
 		if path == prStateFile {
 			continue
 		}
-
-		result, err := processFileForSuggestions(vcs, root, pr.HeadRefOID, path, flagSuggestDryRun)
+		stats, err := suggestFile(vcs, pr.HeadRefOID, path, flagSuggestDryRun)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: %s: %v\n", path, err)
 			continue
 		}
-
-		stats.suggestions += result.suggestions
-		stats.craftComments += result.craftComments
-		stats.warnings += result.warnings
+		total.suggestions += stats.suggestions
+		total.comments += stats.comments
 	}
 
-	// Summary
 	fmt.Printf("\nResults:\n")
-	fmt.Printf("  %d suggestions created\n", stats.suggestions)
-	fmt.Printf("  %d craft comments created\n", stats.craftComments)
-	if stats.warnings > 0 {
-		fmt.Printf("  %d warnings (pure additions skipped)\n", stats.warnings)
-	}
+	fmt.Printf("  %d suggestions created\n", total.suggestions)
+	fmt.Printf("  %d craft comments created\n", total.comments)
 
-	// Commit if not dry-run
-	if !flagSuggestDryRun && (stats.suggestions > 0 || stats.craftComments > 0) {
+	if !flagSuggestDryRun && total != (suggestStats{}) {
 		fmt.Print("\nCommitting changes... ")
-		commitMsg := fmt.Sprintf("craft: convert %d edits to suggestions", stats.suggestions+stats.craftComments)
+		commitMsg := fmt.Sprintf("craft: convert %d edits to suggestions", total.suggestions+total.comments)
 		if err := vcs.Commit(commitMsg); err != nil {
 			return fmt.Errorf("committing: %w", err)
 		}
@@ -146,177 +101,127 @@ func runSuggest(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-type processResult struct {
-	suggestions   int
-	craftComments int
-	warnings      int
-}
-
-// transformResult holds the output of transformFileWithSuggestions.
-type transformResult struct {
-	Content  string // Transformed file content
-	Stats    processResult
-	Warnings []string // Warning messages for pure additions etc.
-}
-
-// transformFileWithSuggestions is the pure transformation logic.
-// It takes original file content and diff output, returns the transformed content
-// with suggestions/comments inserted.
-func transformFileWithSuggestions(originalContent, diffOutput, path string) transformResult {
-	var result transformResult
-
-	hunks := parseUnifiedDiff(diffOutput)
-	if len(hunks) == 0 {
-		result.Content = originalContent
-		return result
-	}
-
-	originalLines := strings.Split(originalContent, "\n")
-	style := getCommentStyle(path)
-
-	// Classify each hunk
-	for _, hunk := range hunks {
-		switch classifyHunk(hunk, style) {
-		case HunkCraftComment:
-			result.Stats.craftComments++ // Preserved existing craft comment
-		case HunkSuggestion:
-			result.Stats.suggestions++
-		case HunkCodeComment:
-			result.Stats.craftComments++
-		case HunkWarnPureAdd:
-			result.Stats.warnings++
-			result.Warnings = append(result.Warnings,
-				fmt.Sprintf("%s:%d: pure code addition, skipping", path, hunk.NewStart))
-		case HunkWarnMixed:
-			result.Stats.warnings++
-			result.Warnings = append(result.Warnings,
-				fmt.Sprintf("%s:%d: craft comments mixed with code changes, skipping (use ,S to add comments to suggestions)", path, hunk.NewStart))
-		}
-	}
-
-	if result.Stats.suggestions == 0 && result.Stats.craftComments == 0 {
-		result.Content = originalContent
-		return result
-	}
-
-	// Build new file content: original code + craft comments/suggestions
-	// Process hunks from bottom to top so line numbers stay valid
-	sort.Slice(hunks, func(i, j int) bool {
-		return hunks[i].OldStart > hunks[j].OldStart
-	})
-
-	resultLines := make([]string, len(originalLines))
-	copy(resultLines, originalLines)
-
-	for _, hunk := range hunks {
-		if hunk.Classification == HunkWarnPureAdd || hunk.Classification == HunkWarnMixed {
-			continue
-		}
-
-		// Get indent from the first old line (or first new line if pure add)
-		indent := ""
-		if len(hunk.OldLines) > 0 {
-			indent = getIndent(hunk.OldLines[0])
-		} else if len(hunk.NewLines) > 0 {
-			indent = getIndent(hunk.NewLines[0])
-		}
-
-		var commentLines []string
-
-		switch hunk.Classification {
-		case HunkCraftComment:
-			// Preserve existing craft comments (copy them as-is)
-			commentLines = hunk.NewLines
-		case HunkSuggestion:
-			commentLines = buildSuggestionComment(style, indent, *hunk)
-		case HunkCodeComment:
-			commentLines = buildCraftCommentFromCodeComments(style, indent, *hunk)
-		}
-
-		// Insert after the hunk's old lines
-		// OldStart is 1-based, and we want to insert after the last old line
-		// For pure additions (OldCount=0), OldStart is the line after which to insert
-		insertPos := hunk.OldStart + hunk.OldCount - 1
-		if hunk.OldCount == 0 {
-			insertPos = hunk.OldStart
-		}
-		if insertPos < 0 {
-			insertPos = 0
-		}
-		if insertPos > len(resultLines) {
-			insertPos = len(resultLines)
-		}
-
-		newResultLines := make([]string, 0, len(resultLines)+len(commentLines))
-		newResultLines = append(newResultLines, resultLines[:insertPos]...)
-		newResultLines = append(newResultLines, commentLines...)
-		newResultLines = append(newResultLines, resultLines[insertPos:]...)
-		resultLines = newResultLines
-	}
-
-	result.Content = strings.Join(resultLines, "\n")
-	return result
-}
-
-func processFileForSuggestions(vcs VCS, root, headCommit, path string, dryRun bool) (processResult, error) {
-	var result processResult
-
-	// Get the diff for this file
-	diffOutput, err := vcs.GetFileDiff(headCommit, path)
+// suggestFile converts code edits in one file to craft comments.
+func suggestFile(vcs VCS, headCommit, path string, dryRun bool) (suggestStats, error) {
+	head, err := vcs.GetFileAtCommit(headCommit, path)
 	if err != nil {
-		return result, err
+		return suggestStats{}, fmt.Errorf("not in PR head, skipping (new file?)")
 	}
-
-	if diffOutput == "" {
-		return result, nil
-	}
-
-	// Get original file content from head commit
-	originalContent, err := vcs.GetFileAtCommit(headCommit, path)
+	fullPath := filepath.Join(vcs.Root(), path)
+	current, err := os.ReadFile(fullPath)
 	if err != nil {
-		// File might not exist at head commit (newly added file)
-		// All changes would be pure additions, skip with warning
-		fmt.Fprintf(os.Stderr, "Warning: %s: file not in PR head, skipping (new file?)\n", path)
-		return result, nil
+		return suggestStats{}, err
 	}
 
-	// Transform the file
-	transformed := transformFileWithSuggestions(originalContent, diffOutput, path)
-	result = transformed.Stats
-
-	// Print warnings
-	for _, warning := range transformed.Warnings {
-		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
+	content, stats := transformFileWithSuggestions(head, string(current), path)
+	if stats == (suggestStats{}) {
+		return stats, nil
 	}
 
-	if result.suggestions == 0 && result.craftComments == 0 {
-		return result, nil
-	}
-
-	// Write or show the result
 	if dryRun {
 		fmt.Printf("\n--- %s (dry-run) ---\n", path)
-		for i, line := range strings.Split(transformed.Content, "\n") {
+		for i, line := range strings.Split(content, "\n") {
 			fmt.Printf("%4d: %s\n", i+1, line)
 		}
-	} else {
-		fullPath := filepath.Join(root, path)
-		if err := os.WriteFile(fullPath, []byte(transformed.Content), 0644); err != nil {
-			return result, fmt.Errorf("writing file: %w", err)
-		}
-		fmt.Printf("  %s: %d suggestions, %d comments\n", path, result.suggestions, result.craftComments)
+		return stats, nil
 	}
-
-	return result, nil
+	if err := os.WriteFile(fullPath, []byte(content), 0644); err != nil {
+		return stats, fmt.Errorf("writing file: %w", err)
+	}
+	fmt.Printf("  %s: %d suggestions, %d comments\n", path, stats.suggestions, stats.comments)
+	return stats, nil
 }
 
-// getFileHunks returns parsed diff hunks for a file.
-func getFileHunks(vcs VCS, commit, path string) ([]*Hunk, error) {
-	diffOutput, err := vcs.GetFileDiff(commit, path)
-	if err != nil {
-		return nil, err
+// transformFileWithSuggestions converts code edits in current (relative to head)
+// into craft comments, keeping existing craft comments. The code in the result
+// is head's, i.e. the edits themselves are reverted.
+func transformFileWithSuggestions(head, current, path string) (string, suggestStats) {
+	style := getCommentStyle(path)
+	headLines := strings.Split(head, "\n")
+	cur := splitCraftLines(strings.Split(current, "\n"))
+
+	// Existing craft comments attached to current code lines j1+1..j2
+	craftIn := func(j1, j2 int) []string {
+		var lines []string
+		for j := j1 + 1; j <= j2; j++ {
+			lines = append(lines, cur.craftAfter[j]...)
+		}
+		return lines
 	}
-	return parseUnifiedDiff(diffOutput), nil
+
+	var stats suggestStats
+	out := append([]string(nil), cur.craftAfter[0]...)
+	for _, op := range diffLines(headLines, cur.code) {
+		oldLines, newLines := headLines[op.I1:op.I2], cur.code[op.J1:op.J2]
+		switch op.Tag {
+		case 'e':
+			for k, line := range oldLines {
+				out = append(out, line)
+				out = append(out, cur.craftAfter[op.J1+k+1]...)
+			}
+		case 'i':
+			// Lines inserted after head line I1, which (along with any craft
+			// comments on it) is already in out.
+			out = append(out, craftIn(op.J1, op.J2)...)
+			above := headLines[op.I1-1]
+			if allCodeComments(newLines, style) {
+				out = append(out, codeCommentToCraft(style, getIndent(above), newLines)...)
+				stats.comments++
+			} else {
+				// Suggest replacing the line above with itself plus the new lines
+				out = append(out, suggestionLines(style, getIndent(above), 1, append([]string{above}, newLines...))...)
+				stats.suggestions++
+			}
+		case 'r', 'd':
+			out = append(out, oldLines...)
+			out = append(out, craftIn(op.J1, op.J2)...)
+			out = append(out, suggestionLines(style, getIndent(oldLines[len(oldLines)-1]), len(oldLines), newLines)...)
+			stats.suggestions++
+		}
+	}
+	out = append(out, cur.trailer...)
+
+	if stats == (suggestStats{}) {
+		return current, stats
+	}
+	return strings.Join(out, "\n"), stats
+}
+
+// diffLines diffs two files' lines, ignoring trailing whitespace.
+// Insertions at the very top are folded into a replacement of the first line,
+// so that every opcode has a head line to attach a comment to.
+func diffLines(a, b []string) []difflib.OpCode {
+	trim := func(lines []string) []string {
+		out := make([]string, len(lines))
+		for i, l := range lines {
+			out[i] = strings.TrimRight(l, " \t\r")
+		}
+		return out
+	}
+	ops := difflib.NewMatcherWithJunk(trim(a), trim(b), false, nil).GetOpCodes()
+
+	if len(ops) >= 2 && ops[0].Tag == 'i' && ops[0].I1 == 0 && ops[1].Tag == 'e' {
+		ops[0] = difflib.OpCode{Tag: 'r', I1: 0, I2: 1, J1: 0, J2: ops[0].J2 + 1}
+		ops[1].I1++
+		ops[1].J1++
+		if ops[1].I1 == ops[1].I2 {
+			ops = append(ops[:1], ops[2:]...)
+		}
+	}
+	return ops
+}
+
+// codeChangeLines returns the head line numbers where current's code (ignoring
+// craft comments) differs from head.
+func codeChangeLines(head, current string) []int {
+	code, _ := stripCraftLines(strings.Split(current, "\n"))
+	var lines []int
+	for _, op := range diffLines(strings.Split(head, "\n"), code) {
+		if op.Tag != 'e' {
+			lines = append(lines, op.I1+1)
+		}
+	}
+	return lines
 }
 
 // CheckForNonCraftChanges checks if there are any code changes that haven't been
@@ -328,209 +233,79 @@ func CheckForNonCraftChanges(vcs VCS, headCommit string) error {
 	}
 
 	var problems []string
-
 	for _, path := range files {
 		if path == prStateFile {
 			continue
 		}
-
-		hunks, err := getFileHunks(vcs, headCommit, path)
+		current, err := os.ReadFile(filepath.Join(vcs.Root(), path))
 		if err != nil {
-			// File might not exist at head commit, that's a problem too
-			problems = append(problems, fmt.Sprintf("%s: new file with code changes", path))
+			problems = append(problems, fmt.Sprintf("%s: deleted", path))
 			continue
 		}
-
-		style := getCommentStyle(path)
-
-		for _, hunk := range hunks {
-			switch classifyHunk(hunk, style) {
-			case HunkSuggestion:
-				problems = append(problems, fmt.Sprintf("%s:%d: code change not converted to suggestion", path, hunk.NewStart))
-			case HunkCodeComment:
-				problems = append(problems, fmt.Sprintf("%s:%d: code comment not converted to craft comment", path, hunk.NewStart))
-			case HunkWarnPureAdd:
-				problems = append(problems, fmt.Sprintf("%s:%d: pure code addition", path, hunk.NewStart))
-			case HunkWarnMixed:
-				problems = append(problems, fmt.Sprintf("%s:%d: craft comments mixed with code changes", path, hunk.NewStart))
+		head, err := vcs.GetFileAtCommit(headCommit, path)
+		if err != nil {
+			// Not in the PR head. That's fine if it only holds comments on a file
+			// the PR deleted.
+			code, _ := stripCraftLines(strings.Split(string(current), "\n"))
+			if strings.TrimSpace(strings.Join(code, "")) != "" {
+				problems = append(problems, fmt.Sprintf("%s: new file", path))
 			}
+			continue
+		}
+		for _, line := range codeChangeLines(head, string(current)) {
+			problems = append(problems, fmt.Sprintf("%s:%d: code change", path, line))
 		}
 	}
 
 	if len(problems) > 0 {
 		return fmt.Errorf("found non-craft code changes:\n  %s\n\nRun 'craft suggest' to convert code changes to suggestions", strings.Join(problems, "\n  "))
 	}
-
 	return nil
-}
-
-// parseUnifiedDiff parses unified diff output into hunks.
-func parseUnifiedDiff(diff string) (hunks []*Hunk) {
-	// Regex to match hunk headers: @@ -oldStart,oldCount +newStart,newCount @@
-	hunkHeaderRe := regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
-
-	lines := strings.Split(diff, "\n")
-	var currentHunk *Hunk
-
-	for _, line := range lines {
-		if matches := hunkHeaderRe.FindStringSubmatch(line); matches != nil {
-			// Save previous hunk
-			if currentHunk != nil {
-				hunks = append(hunks, currentHunk)
-			}
-
-			// Parse hunk header
-			oldStart := 0
-			oldCount := 1 // default if not specified
-			newStart := 0
-			newCount := 1
-
-			fmt.Sscanf(matches[1], "%d", &oldStart)
-			if matches[2] != "" {
-				fmt.Sscanf(matches[2], "%d", &oldCount)
-			}
-			fmt.Sscanf(matches[3], "%d", &newStart)
-			if matches[4] != "" {
-				fmt.Sscanf(matches[4], "%d", &newCount)
-			}
-
-			currentHunk = &Hunk{
-				OldStart: oldStart,
-				OldCount: oldCount,
-				NewStart: newStart,
-				NewCount: newCount,
-			}
-			continue
-		}
-
-		if currentHunk == nil {
-			continue
-		}
-
-		if strings.HasPrefix(line, "-") {
-			currentHunk.OldLines = append(currentHunk.OldLines, strings.TrimPrefix(line, "-"))
-		} else if strings.HasPrefix(line, "+") {
-			currentHunk.NewLines = append(currentHunk.NewLines, strings.TrimPrefix(line, "+"))
-		}
-		// Context lines (starting with " ") are ignored since we use -U0
-	}
-
-	// Don't forget the last hunk
-	if currentHunk != nil {
-		hunks = append(hunks, currentHunk)
-	}
-	return
-}
-
-// classifyHunk determines what to do with a hunk and sets hunk.Classification.
-func classifyHunk(hunk *Hunk, style commentStyle) (classification HunkClassification) {
-	defer func() { hunk.Classification = classification }()
-
-	// Filter out empty lines and craft comment lines from new lines
-	var filteredNewLines []string
-	for _, line := range hunk.NewLines {
-		if line != "" && !isCraftCommentLine(line) {
-			filteredNewLines = append(filteredNewLines, line)
-		}
-	}
-
-	hasCraftComments := len(filteredNewLines) < len(hunk.NewLines)
-
-	// If all new lines were craft comments and no deletions, preserve as-is
-	if len(filteredNewLines) == 0 && len(hunk.OldLines) == 0 {
-		return HunkCraftComment
-	}
-
-	// If there are deletions, this is a code change -> suggestion
-	if len(hunk.OldLines) > 0 {
-		// But if there are also craft comments mixed in, warn
-		if hasCraftComments {
-			return HunkWarnMixed
-		}
-		return HunkSuggestion
-	}
-
-	// Pure additions - check if they're all code comments
-	allCodeComments := true
-	for _, line := range filteredNewLines {
-		if !isCodeCommentLine(line, style) {
-			allCodeComments = false
-			break
-		}
-	}
-
-	if allCodeComments && len(filteredNewLines) > 0 {
-		return HunkCodeComment
-	}
-
-	// Pure code addition - warn and skip
-	return HunkWarnPureAdd
-}
-
-// isCraftCommentLine checks if a line contains craft box characters.
-func isCraftCommentLine(line string) bool {
-	return strings.Contains(line, boxThread) ||
-		strings.Contains(line, boxReply) ||
-		strings.Contains(line, boxBody) ||
-		strings.Contains(line, outdatedCommentsHeader)
 }
 
 // isCodeCommentLine checks if a line is a code comment (starts with comment prefix).
 func isCodeCommentLine(line string, style commentStyle) bool {
-	trimmed := strings.TrimSpace(line)
-	return strings.HasPrefix(trimmed, style.linePrefix)
+	return strings.HasPrefix(strings.TrimSpace(line), style.linePrefix)
 }
 
-// buildSuggestionComment creates a suggestion comment block.
-func buildSuggestionComment(style commentStyle, indent string, hunk Hunk) []string {
-	var lines []string
-
-	// Header - use OldCount from hunk header for accurate range
-	rangeField := ""
-	if hunk.OldCount > 1 {
-		// headerFieldSep is " ─ " so we don't need extra spaces
-		rangeField = fmt.Sprintf("%srange %d", headerFieldSep, -(hunk.OldCount - 1))
-	}
-	header := indent + formatCraftLine(style.linePrefix, boxThread, headerStart+" new"+rangeField)
-	lines = append(lines, header)
-
-	// ```suggestion
-	lines = append(lines, indent+formatCraftLine(style.linePrefix, boxBody, "```suggestion"))
-
-	// New lines (the suggested replacement)
-	for _, newLine := range hunk.NewLines {
-		// Skip craft comment lines in the suggestion
-		if isCraftCommentLine(newLine) {
+// allCodeComments checks if lines are all code comments or blank, with at least one comment.
+func allCodeComments(lines []string, style commentStyle) bool {
+	found := false
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		lines = append(lines, indent+formatCraftLine(style.linePrefix, boxBody, newLine))
+		if !isCodeCommentLine(line, style) {
+			return false
+		}
+		found = true
 	}
-
-	// ```
-	lines = append(lines, indent+formatCraftLine(style.linePrefix, boxBody, "```"))
-
-	return lines
+	return found
 }
 
-// buildCraftCommentFromCodeComments converts code comments to craft comments.
-func buildCraftCommentFromCodeComments(style commentStyle, indent string, hunk Hunk) []string {
-	var lines []string
+// suggestionLines creates a suggestion comment replacing the rangeLen lines
+// ending at the line it's attached to.
+func suggestionLines(style commentStyle, indent string, rangeLen int, newLines []string) []string {
+	h := Header{IsNew: true}
+	if rangeLen > 1 {
+		h.Range = -(rangeLen - 1)
+	}
+	line := func(box, content string) string {
+		return indent + formatCraftLine(style.linePrefix, box, content)
+	}
+	lines := []string{line(boxThread, formatHeader(h)), line(boxBody, "```suggestion")}
+	for _, l := range newLines {
+		lines = append(lines, line(boxBody, l))
+	}
+	return append(lines, line(boxBody, "```"))
+}
 
-	// Header
-	header := indent + formatCraftLine(style.linePrefix, boxThread, headerStart+" new")
-	lines = append(lines, header)
-
-	// Extract comment text from code comment lines
-	for _, newLine := range hunk.NewLines {
-		if isCraftCommentLine(newLine) {
-			continue
-		}
-		// Strip the code comment prefix to get just the text
-		trimmed := strings.TrimSpace(newLine)
-		text := strings.TrimPrefix(trimmed, style.linePrefix)
-		text = strings.TrimSpace(text)
+// codeCommentToCraft converts code comments to a new craft comment.
+func codeCommentToCraft(style commentStyle, indent string, commentLines []string) []string {
+	lines := []string{indent + formatCraftLine(style.linePrefix, boxThread, formatHeader(Header{IsNew: true}))}
+	for _, l := range commentLines {
+		text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), style.linePrefix))
 		lines = append(lines, indent+formatCraftLine(style.linePrefix, boxBody, text))
 	}
-
 	return lines
 }

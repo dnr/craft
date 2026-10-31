@@ -102,6 +102,17 @@ func TestClearCraftContent(t *testing.T) {
 			changed: true,
 		},
 		{
+			name: "comment prefix from a different editor",
+			path: "README.md",
+			input: "hello\n" +
+				"<!-- ╓───── new\n" +
+				"<!-- ║ md comment\n" +
+				"world\n",
+			expected: "hello\n" +
+				"world\n",
+			changed: true,
+		},
+		{
 			name: "new (unsent) comments also cleared",
 			path: "code.go",
 			input: "line 1\n" +
@@ -137,7 +148,7 @@ func TestClearCraftContent(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, changed := clearCraftContent(tt.input, tt.path)
+			result, changed := clearCraftContent(tt.input)
 			assert.Equal(t, tt.changed, changed, "changed")
 			if changed {
 				assert.Equal(t, tt.expected, result)
@@ -190,7 +201,7 @@ func TestClearCraftContentRoundTrip(t *testing.T) {
 	assert.NotEqual(t, original, serialized)
 
 	// Clear should restore original
-	cleared, changed := clearCraftContent(serialized, "main.go")
+	cleared, changed := clearCraftContent(serialized)
 	assert.True(t, changed)
 	assert.Equal(t, original, cleared)
 }
@@ -231,7 +242,7 @@ func TestClearCraftContentWithOutdatedRoundTrip(t *testing.T) {
 	serialized := string(memfs["file.go"].Data)
 	assert.Contains(t, serialized, outdatedCommentsHeader)
 
-	cleared, changed := clearCraftContent(serialized, "file.go")
+	cleared, changed := clearCraftContent(serialized)
 	assert.True(t, changed)
 	assert.Equal(t, original, cleared)
 }

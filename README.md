@@ -82,8 +82,9 @@ To get the next round, just run `craft get` again.
 ## magic suggestions
 
 To make suggestions even easier, you can just edit the new code and run `craft
-suggest`. It'll turn your edits into special craft comments, which you can
-follow up with `craft send`.
+suggest`. It'll turn your edits into special craft comments (and restore the
+original code), which you can follow up with `craft send`. Added lines become a
+suggestion that replaces the line above them with itself plus the new lines.
 
 It'll also turn new _plain code_ comments into craft comments, so you don't need
 editor integration to add new comments (although you do to reply).

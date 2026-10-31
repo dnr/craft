@@ -24,8 +24,10 @@ Examples:
 	Args: cobra.NoArgs,
 }
 
-var flagClearDryRun bool
-var flagClearCommit bool
+var (
+	flagClearDryRun bool
+	flagClearCommit bool
+)
 
 func init() {
 	clearCmd.Flags().BoolVar(&flagClearDryRun, "dry-run", false, "Show what would be changed without modifying files")
@@ -101,7 +103,7 @@ func clearCraftComments(root, path string, dryRun bool) (bool, error) {
 		return false, err
 	}
 
-	cleared, changed := clearCraftContent(string(content), path)
+	cleared, changed := clearCraftContent(string(content))
 	if !changed {
 		return false, nil
 	}
@@ -116,39 +118,8 @@ func clearCraftComments(root, path string, dryRun bool) (bool, error) {
 
 // clearCraftContent removes all craft comment lines from file content.
 // Returns the cleaned content and whether any changes were made.
-func clearCraftContent(content, path string) (string, bool) {
-	style := getCommentStyle(path)
-	lines := strings.Split(content, "\n")
-
-	var result []string
-	inOutdatedSection := false
-	changed := false
-
-	for _, line := range lines {
-		// Check for outdated comments header
-		trimmed := strings.TrimSpace(line)
-		if strings.HasSuffix(trimmed, outdatedCommentsHeader) {
-			inOutdatedSection = true
-			changed = true
-			continue
-		}
-
-		// In the outdated section, everything is craft
-		if inOutdatedSection {
-			changed = true
-			continue
-		}
-
-		// Check for craft box characters
-		_, _, isCraft := parseCraftLine(line, style.linePrefix)
-		if isCraft {
-			changed = true
-			continue
-		}
-
-		result = append(result, line)
-	}
-
+func clearCraftContent(content string) (string, bool) {
+	result, changed := stripCraftLines(strings.Split(content, "\n"))
 	if !changed {
 		return content, false
 	}

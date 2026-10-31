@@ -1,236 +1,10 @@
 package main
 
 import (
-	"os"
-	"os/exec"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
-
-func TestParseUnifiedDiff(t *testing.T) {
-	tests := []struct {
-		name     string
-		diff     string
-		expected []Hunk
-	}{
-		{
-			name: "single line change",
-			diff: `diff --git a/foo.go b/foo.go
-index abc123..def456 100644
---- a/foo.go
-+++ b/foo.go
-@@ -5 +5 @@ func foo() {
--    old line
-+    new line`,
-			expected: []Hunk{
-				{
-					OldStart: 5, OldCount: 1,
-					NewStart: 5, NewCount: 1,
-					OldLines: []string{"    old line"},
-					NewLines: []string{"    new line"},
-				},
-			},
-		},
-		{
-			name: "multi-line change",
-			diff: `@@ -10,3 +10,2 @@
--line 1
--line 2
--line 3
-+new line 1
-+new line 2`,
-			expected: []Hunk{
-				{
-					OldStart: 10, OldCount: 3,
-					NewStart: 10, NewCount: 2,
-					OldLines: []string{"line 1", "line 2", "line 3"},
-					NewLines: []string{"new line 1", "new line 2"},
-				},
-			},
-		},
-		{
-			name: "pure addition",
-			diff: `@@ -5,0 +6,2 @@
-+added line 1
-+added line 2`,
-			expected: []Hunk{
-				{
-					OldStart: 5, OldCount: 0,
-					NewStart: 6, NewCount: 2,
-					OldLines: nil,
-					NewLines: []string{"added line 1", "added line 2"},
-				},
-			},
-		},
-		{
-			name: "pure deletion",
-			diff: `@@ -5,2 +4,0 @@
--deleted line 1
--deleted line 2`,
-			expected: []Hunk{
-				{
-					OldStart: 5, OldCount: 2,
-					NewStart: 4, NewCount: 0,
-					OldLines: []string{"deleted line 1", "deleted line 2"},
-					NewLines: nil,
-				},
-			},
-		},
-		{
-			name: "multiple hunks",
-			diff: `@@ -5 +5 @@
--old1
-+new1
-@@ -20 +20 @@
--old2
-+new2`,
-			expected: []Hunk{
-				{
-					OldStart: 5, OldCount: 1,
-					NewStart: 5, NewCount: 1,
-					OldLines: []string{"old1"},
-					NewLines: []string{"new1"},
-				},
-				{
-					OldStart: 20, OldCount: 1,
-					NewStart: 20, NewCount: 1,
-					OldLines: []string{"old2"},
-					NewLines: []string{"new2"},
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			hunks := parseUnifiedDiff(tt.diff)
-
-			require.Len(t, hunks, len(tt.expected))
-
-			for i, got := range hunks {
-				want := tt.expected[i]
-				assert.Equal(t, want.OldStart, got.OldStart, "hunk %d OldStart", i)
-				assert.Equal(t, want.OldCount, got.OldCount, "hunk %d OldCount", i)
-				assert.Equal(t, want.NewStart, got.NewStart, "hunk %d NewStart", i)
-				assert.Equal(t, want.NewCount, got.NewCount, "hunk %d NewCount", i)
-				assert.Equal(t, want.OldLines, got.OldLines, "hunk %d OldLines", i)
-				assert.Equal(t, want.NewLines, got.NewLines, "hunk %d NewLines", i)
-			}
-		})
-	}
-}
-
-func TestClassifyHunk(t *testing.T) {
-	goStyle := commentStyle{linePrefix: "//"}
-
-	tests := []struct {
-		name     string
-		hunk     Hunk
-		style    commentStyle
-		expected HunkClassification
-	}{
-		{
-			name: "code change -> suggestion",
-			hunk: Hunk{
-				OldLines: []string{"    old code"},
-				NewLines: []string{"    new code"},
-			},
-			style:    goStyle,
-			expected: HunkSuggestion,
-		},
-		{
-			name: "pure deletion -> suggestion",
-			hunk: Hunk{
-				OldLines: []string{"    deleted line"},
-				NewLines: nil,
-			},
-			style:    goStyle,
-			expected: HunkSuggestion,
-		},
-		{
-			name: "pure code comment addition -> code comment",
-			hunk: Hunk{
-				OldLines: nil,
-				NewLines: []string{"    // this is a comment"},
-			},
-			style:    goStyle,
-			expected: HunkCodeComment,
-		},
-		{
-			name: "multiple code comments -> code comment",
-			hunk: Hunk{
-				OldLines: nil,
-				NewLines: []string{"    // comment 1", "    // comment 2"},
-			},
-			style:    goStyle,
-			expected: HunkCodeComment,
-		},
-		{
-			name: "pure code addition -> warn",
-			hunk: Hunk{
-				OldLines: nil,
-				NewLines: []string{"    newFunction()"},
-			},
-			style:    goStyle,
-			expected: HunkWarnPureAdd,
-		},
-		{
-			name: "mixed code and comment addition -> warn",
-			hunk: Hunk{
-				OldLines: nil,
-				NewLines: []string{"    // comment", "    code()"},
-			},
-			style:    goStyle,
-			expected: HunkWarnPureAdd,
-		},
-		{
-			name: "craft comment only -> preserve",
-			hunk: Hunk{
-				OldLines: nil,
-				NewLines: []string{"// ╓───── new", "// ║ hello"},
-			},
-			style:    goStyle,
-			expected: HunkCraftComment,
-		},
-		{
-			name: "code change with craft comment -> warn mixed",
-			hunk: Hunk{
-				OldLines: []string{"    old code"},
-				NewLines: []string{"    new code", "// ╓───── new"},
-			},
-			style:    goStyle,
-			expected: HunkWarnMixed,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			hunk := tt.hunk
-			classifyHunk(&hunk, tt.style)
-			assert.Equal(t, tt.expected, hunk.Classification)
-		})
-	}
-}
-
-func TestIsCraftCommentLine(t *testing.T) {
-	tests := []struct {
-		line     string
-		expected bool
-	}{
-		{"// ╓───── new", true},
-		{"// ╟───── reply", true},
-		{"// ║ body text", true},
-		{"// regular comment", false},
-		{"    code();", false},
-		{"", false},
-	}
-
-	for _, tt := range tests {
-		assert.Equal(t, tt.expected, isCraftCommentLine(tt.line), "line: %q", tt.line)
-	}
-}
 
 func TestIsCodeCommentLine(t *testing.T) {
 	goStyle := commentStyle{linePrefix: "//"}
@@ -254,34 +28,11 @@ func TestIsCodeCommentLine(t *testing.T) {
 	}
 }
 
-// generateDiff shells out to diff to produce a unified diff between two strings.
-// Returns empty string if files are identical.
-func generateDiff(t *testing.T, before, after string) string {
-	t.Helper()
-
-	cmd := exec.Command("diff", "-U0", "/dev/fd/3", "/dev/fd/4")
-
-	beforeR, beforeW, _ := os.Pipe()
-	afterR, afterW, _ := os.Pipe()
-	cmd.ExtraFiles = []*os.File{beforeR, afterR}
-
-	go func() { beforeW.WriteString(before); beforeW.Close() }()
-	go func() { afterW.WriteString(after); afterW.Close() }()
-
-	out, _ := cmd.Output() // diff returns non-zero when files differ
-	beforeR.Close()
-	afterR.Close()
-	return string(out)
-}
-
 func TestTransformFileWithSuggestions(t *testing.T) {
-	// This is a golden test that exercises the full transformation pipeline.
-	// It tests:
+	// Golden test that exercises the full transformation:
 	// 1. Code change -> suggestion
 	// 2. Code comment addition -> craft comment
-	// 3. Pure code addition -> warning (skipped)
-	// 4. Existing craft comments -> skipped (not copied to output currently)
-
+	// 3. Pure code addition -> suggestion on the line above
 	before := `package main
 
 func example() {
@@ -315,18 +66,19 @@ func example() {
 	// ╓───── new
 	// ║ This is a review comment
 	alsoKeep := false
+	// ╓───── new
+	// ║ ` + "```" + `suggestion
+	// ║ 	alsoKeep := false
+	// ║ 	pureAddition := "this is new code"
+	// ║ ` + "```" + `
 }
 `
 
-	diff := generateDiff(t, before, after)
-	require.NotEmpty(t, diff, "diff generated empty output")
+	result, stats := transformFileWithSuggestions(before, after, "test.go")
 
-	result := transformFileWithSuggestions(before, diff, "test.go")
-
-	assert.Equal(t, 1, result.Stats.suggestions)
-	assert.Equal(t, 1, result.Stats.craftComments)
-	assert.Equal(t, 1, result.Stats.warnings)
-	assert.Equal(t, expected, result.Content)
+	assert.Equal(t, 2, stats.suggestions)
+	assert.Equal(t, 1, stats.comments)
+	assert.Equal(t, expected, result)
 }
 
 func TestTransformMultiLineChange(t *testing.T) {
@@ -343,8 +95,7 @@ func TestTransformMultiLineChange(t *testing.T) {
 }
 `
 
-	// range -2 means 3 lines are being replaced (range = -(OldCount-1))
-	// headerFieldSep is " ─ " so header looks like "new ─ range -2"
+	// range -2 means 3 lines are being replaced
 	expected := "func foo() {\n" +
 		"\tline1 := 1\n" +
 		"\tline2 := 2\n" +
@@ -356,11 +107,10 @@ func TestTransformMultiLineChange(t *testing.T) {
 		"\t// ║ ```\n" +
 		"}\n"
 
-	diff := generateDiff(t, before, after)
-	result := transformFileWithSuggestions(before, diff, "test.go")
+	result, stats := transformFileWithSuggestions(before, after, "test.go")
 
-	assert.Equal(t, 1, result.Stats.suggestions)
-	assert.Equal(t, expected, result.Content)
+	assert.Equal(t, 1, stats.suggestions)
+	assert.Equal(t, expected, result)
 }
 
 func TestTransformDeletion(t *testing.T) {
@@ -389,11 +139,10 @@ func TestTransformDeletion(t *testing.T) {
 }
 `
 
-	diff := generateDiff(t, before, after)
-	result := transformFileWithSuggestions(before, diff, "test.go")
+	result, stats := transformFileWithSuggestions(before, after, "test.go")
 
-	assert.Equal(t, 1, result.Stats.suggestions)
-	assert.Equal(t, expected, result.Content)
+	assert.Equal(t, 1, stats.suggestions)
+	assert.Equal(t, expected, result)
 }
 
 func TestTransformPythonFile(t *testing.T) {
@@ -416,11 +165,10 @@ func TestTransformPythonFile(t *testing.T) {
     return True
 `
 
-	diff := generateDiff(t, before, after)
-	result := transformFileWithSuggestions(before, diff, "test.py")
+	result, stats := transformFileWithSuggestions(before, after, "test.py")
 
-	assert.Equal(t, 1, result.Stats.suggestions)
-	assert.Equal(t, expected, result.Content)
+	assert.Equal(t, 1, stats.suggestions)
+	assert.Equal(t, expected, result)
 }
 
 func TestTransformCodeCommentAlone(t *testing.T) {
@@ -445,23 +193,21 @@ func TestTransformCodeCommentAlone(t *testing.T) {
 }
 `
 
-	diff := generateDiff(t, before, after)
-	result := transformFileWithSuggestions(before, diff, "test.go")
+	result, stats := transformFileWithSuggestions(before, after, "test.go")
 
-	assert.Equal(t, 0, result.Stats.suggestions)
-	assert.Equal(t, 1, result.Stats.craftComments)
-	assert.Equal(t, expected, result.Content)
+	assert.Equal(t, 0, stats.suggestions)
+	assert.Equal(t, 1, stats.comments)
+	assert.Equal(t, expected, result)
 }
 
-func TestTransformWarnsMixedCraftAndCodeChanges(t *testing.T) {
+func TestTransformCraftCommentNextToCodeChange(t *testing.T) {
 	before := `func foo() {
 	x := 1
 	y := 2
 }
 `
 
-	// User added a craft comment adjacent to a code edit - these get combined
-	// into one hunk by diff, and we warn about it
+	// A craft comment directly above an edited line doesn't get in the way
 	after := `func foo() {
 	x := 1
 	// ╓───── new
@@ -470,14 +216,53 @@ func TestTransformWarnsMixedCraftAndCodeChanges(t *testing.T) {
 }
 `
 
-	diff := generateDiff(t, before, after)
-	result := transformFileWithSuggestions(before, diff, "test.go")
+	expected := `func foo() {
+	x := 1
+	// ╓───── new
+	// ║ existing craft comment
+	y := 2
+	// ╓───── new
+	// ║ ` + "```" + `suggestion
+	// ║ 	newY := 22
+	// ║ ` + "```" + `
+}
+`
 
-	// The mixed hunk should be skipped with a warning
-	assert.Equal(t, 0, result.Stats.suggestions)
-	assert.Equal(t, 1, result.Stats.warnings)
-	assert.Len(t, result.Warnings, 1)
-	assert.Contains(t, result.Warnings[0], "craft comments mixed with code changes")
+	result, stats := transformFileWithSuggestions(before, after, "test.go")
+
+	assert.Equal(t, 1, stats.suggestions)
+	assert.Equal(t, expected, result)
+}
+
+func TestTransformCraftCommentOnChangedLine(t *testing.T) {
+	before := `a
+b
+c
+`
+
+	// Existing comment thread on a line that was then edited
+	after := `a
+B
+// ╓───── @alice ─ at 2025-01-15 12:34 ─ prrc kwDOPgi5ks6AAA111
+// ║ Should this be uppercase?
+c
+`
+
+	expected := `a
+b
+// ╓───── @alice ─ at 2025-01-15 12:34 ─ prrc kwDOPgi5ks6AAA111
+// ║ Should this be uppercase?
+// ╓───── new
+// ║ ` + "```" + `suggestion
+// ║ B
+// ║ ` + "```" + `
+c
+`
+
+	result, stats := transformFileWithSuggestions(before, after, "test.go")
+
+	assert.Equal(t, 1, stats.suggestions)
+	assert.Equal(t, expected, result)
 }
 
 func TestTransformPreservesPureCraftComments(t *testing.T) {
@@ -487,7 +272,6 @@ func TestTransformPreservesPureCraftComments(t *testing.T) {
 }
 `
 
-	// User added a craft comment NOT adjacent to any code changes
 	after := `func foo() {
 	// ╓───── new
 	// ║ a standalone craft comment
@@ -496,19 +280,56 @@ func TestTransformPreservesPureCraftComments(t *testing.T) {
 }
 `
 
-	expected := `func foo() {
-	// ╓───── new
-	// ║ a standalone craft comment
-	x := 1
-	y := 2
+	result, stats := transformFileWithSuggestions(before, after, "test.go")
+
+	assert.Equal(t, suggestStats{}, stats)
+	assert.Equal(t, after, result)
 }
-`
 
-	diff := generateDiff(t, before, after)
-	result := transformFileWithSuggestions(before, diff, "test.go")
+func TestTransformPreservesOutdatedSection(t *testing.T) {
+	before := "a\nb\n"
+	// As serialized: the file's own trailing newline, then a blank line, then the section
+	after := "a\nB\n\n\n// ━━━━━━━━━ outdated comments\n// ╓───── @bob ─ outdated ─ origline 9 ─ prrc x\n// ║ old"
 
-	assert.Equal(t, 0, result.Stats.suggestions)
-	assert.Equal(t, 1, result.Stats.craftComments) // Preserved craft comment counts
-	assert.Equal(t, 0, result.Stats.warnings)
-	assert.Equal(t, expected, result.Content)
+	expected := "a\nb\n// ╓───── new\n// ║ ```suggestion\n// ║ B\n// ║ ```\n\n\n// ━━━━━━━━━ outdated comments\n// ╓───── @bob ─ outdated ─ origline 9 ─ prrc x\n// ║ old"
+
+	result, stats := transformFileWithSuggestions(before, after, "test.go")
+
+	assert.Equal(t, 1, stats.suggestions)
+	assert.Equal(t, expected, result)
+}
+
+func TestTransformInsertAtTop(t *testing.T) {
+	before := "a\nb\n"
+	after := "new\na\nb\n"
+
+	expected := "a\n// ╓───── new\n// ║ ```suggestion\n// ║ new\n// ║ a\n// ║ ```\nb\n"
+
+	result, stats := transformFileWithSuggestions(before, after, "test.go")
+
+	assert.Equal(t, 1, stats.suggestions)
+	assert.Equal(t, expected, result)
+}
+
+func TestTransformIgnoresTrailingWhitespace(t *testing.T) {
+	before := "a  \nb\n"
+	after := "a\nb\n"
+
+	result, stats := transformFileWithSuggestions(before, after, "test.go")
+
+	assert.Equal(t, suggestStats{}, stats)
+	assert.Equal(t, after, result)
+}
+
+func TestCodeChangeLines(t *testing.T) {
+	head := "a\nb\nc\nd\n"
+
+	// Only craft comments added, in a different comment syntax: no changes
+	assert.Empty(t, codeChangeLines(head, "a\n<!-- ╓───── new\n<!-- ║ hi\nb\nc\nd\n"))
+
+	// Craft comments plus outdated section: no changes
+	assert.Empty(t, codeChangeLines(head, "a\nb\nc\nd\n\n\n// ━━━━━━━━━ outdated comments\n// ╓───── @x ─ prrc y\n// ║ z"))
+
+	// Edits on lines 2 and 4
+	assert.Equal(t, []int{2, 4}, codeChangeLines(head, "a\nB\nc\n// ╓───── new\n// ║ hi\nD\n"))
 }

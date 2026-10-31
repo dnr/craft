@@ -16,18 +16,19 @@ var debugFetchCmd = &cobra.Command{
 }
 
 var (
-	flagOwner  string
-	flagRepo   string
-	flagNumber int
+	flagDebugFetchOwner  string
+	flagDebugFetchRepo   string
+	flagDebugFetchNumber int
 )
 
 func init() {
-	debugFetchCmd.Flags().StringVar(&flagOwner, "owner", "", "Repository owner")
-	debugFetchCmd.Flags().StringVar(&flagRepo, "repo", "", "Repository name")
-	debugFetchCmd.Flags().IntVar(&flagNumber, "number", 0, "PR number")
+	debugFetchCmd.Flags().StringVar(&flagDebugFetchOwner, "owner", "", "Repository owner")
+	debugFetchCmd.Flags().StringVar(&flagDebugFetchRepo, "repo", "", "Repository name")
+	debugFetchCmd.Flags().IntVar(&flagDebugFetchNumber, "number", 0, "PR number")
 	debugFetchCmd.MarkFlagRequired("owner")
 	debugFetchCmd.MarkFlagRequired("repo")
 	debugFetchCmd.MarkFlagRequired("number")
+	rootCmd.AddCommand(debugFetchCmd)
 }
 
 func runDebugFetch(cmd *cobra.Command, args []string) error {
@@ -39,7 +40,7 @@ func runDebugFetch(cmd *cobra.Command, args []string) error {
 
 	// Create client and fetch PR
 	client := NewGitHubClient(token)
-	pr, err := client.FetchPullRequest(cmd.Context(), flagOwner, flagRepo, flagNumber)
+	pr, err := client.FetchPullRequest(cmd.Context(), flagDebugFetchOwner, flagDebugFetchRepo, flagDebugFetchNumber)
 	if err != nil {
 		return fmt.Errorf("failed to fetch PR: %w", err)
 	}

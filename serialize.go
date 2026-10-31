@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -113,11 +116,25 @@ var commentStyles = map[string]commentStyle{
 	".scm":   {linePrefix: ";;"},
 	".vim":   {linePrefix: "\""},
 	".el":    {linePrefix: ";;"},
+	".cs":    {linePrefix: "//"},
+	".php":   {linePrefix: "//"},
+	".proto": {linePrefix: "//"},
+	".bzl":   {linePrefix: "#"},
+	".nix":   {linePrefix: "#"},
+	".mk":    {linePrefix: "#"},
+	// Matched by full file name
+	"Makefile":   {linePrefix: "#"},
+	"Dockerfile": {linePrefix: "#"},
+	"BUILD":      {linePrefix: "#"},
 }
 
+// getCommentStyle returns the comment style used when writing craft comments.
+// Parsing doesn't depend on it (see craftLineRe).
 func getCommentStyle(path string) commentStyle {
-	ext := filepath.Ext(path)
-	if style, ok := commentStyles[ext]; ok {
+	if style, ok := commentStyles[filepath.Ext(path)]; ok {
+		return style
+	}
+	if style, ok := commentStyles[filepath.Base(path)]; ok {
 		return style
 	}
 	// Default to // for unknown extensions
@@ -138,24 +155,65 @@ func formatCraftLine(linePrefix, boxChar, content string) string {
 	return linePrefix + " " + boxChar + " " + content
 }
 
-// isCraftLine checks if a line (after trimming) starts with a craft box character.
-// Returns the box char and remaining content, or empty string if not a craft line.
-func parseCraftLine(line, commentPrefix string) (boxChar, content string, ok bool) {
-	line = strings.TrimSpace(line)
-	prefix := commentPrefix + " "
-	if !strings.HasPrefix(line, prefix) {
+// craftLineRe matches a craft line: optional indent, a short comment prefix made
+// of punctuation (e.g. "//", "#", "--", "<!--"), a space, then a box char. The
+// prefix is matched loosely so that comments written by an editor with a
+// different idea of the comment syntax (e.g. vim's 'commentstring') are still
+// recognized.
+var craftLineRe = regexp.MustCompile(`^\s*[^\s\w]{1,4} (` + boxThread + `|` + boxReply + `|` + boxBody + `) ?(.*)$`)
+
+// parseCraftLine checks if a line is a craft comment line.
+// Returns the box char and remaining content.
+func parseCraftLine(line string) (boxChar, content string, ok bool) {
+	m := craftLineRe.FindStringSubmatch(line)
+	if m == nil {
 		return "", "", false
 	}
-	line = strings.TrimPrefix(line, prefix)
-	// Check for any of the box characters
-	for _, box := range []string{boxThread, boxReply, boxBody} {
-		if strings.HasPrefix(line, box) {
-			content = strings.TrimPrefix(line, box)
-			content = strings.TrimPrefix(content, " ") // optional space after box char
-			return box, content, true
+	return m[1], m[2], true
+}
+
+// isOutdatedHeader checks if a line is the header of the outdated comments section.
+func isOutdatedHeader(line string) bool {
+	return strings.HasSuffix(strings.TrimSpace(line), outdatedCommentsHeader)
+}
+
+// craftSplit is a file's content separated into code and craft comments.
+type craftSplit struct {
+	code []string
+	// craftAfter[n] holds the craft lines that follow code line n (1-based;
+	// 0 means before the first line).
+	craftAfter map[int][]string
+	// trailer holds the outdated comments section, including the blank line
+	// that serialization puts before it.
+	trailer []string
+}
+
+// splitCraftLines separates craft comment lines from code lines.
+func splitCraftLines(lines []string) craftSplit {
+	s := craftSplit{craftAfter: make(map[int][]string)}
+	for i, line := range lines {
+		if isOutdatedHeader(line) {
+			if n := len(s.code); n > 0 && s.code[n-1] == "" {
+				s.code = s.code[:n-1]
+				s.trailer = append(s.trailer, "")
+			}
+			s.trailer = append(s.trailer, lines[i:]...)
+			break
+		}
+		if _, _, ok := parseCraftLine(line); ok {
+			s.craftAfter[len(s.code)] = append(s.craftAfter[len(s.code)], line)
+		} else {
+			s.code = append(s.code, line)
 		}
 	}
-	return "", "", false
+	return s
+}
+
+// stripCraftLines removes craft comments and the outdated comments section.
+// Returns the remaining lines and whether anything was removed.
+func stripCraftLines(lines []string) ([]string, bool) {
+	code := splitCraftLines(lines).code
+	return code, len(code) != len(lines)
 }
 
 // Header represents a parsed comment header.
@@ -169,6 +227,8 @@ type Header struct {
 	IsOutdated bool // code has changed since comment was made
 	IsResolved bool // thread has been resolved
 	OrigLine   int  // original line number (for outdated threads)
+
+	ReviewState ReviewState // set for review bodies in PR-STATE.txt
 }
 
 // formatNodeID converts a full node ID to the short format for headers.
@@ -213,6 +273,10 @@ func formatHeader(h Header) string {
 		if !h.Timestamp.IsZero() {
 			fields = append(fields, "at "+h.Timestamp.Format("2006-01-02 15:04"))
 		}
+	}
+
+	if h.ReviewState != "" {
+		fields = append(fields, "review "+strings.ToLower(string(h.ReviewState)))
 	}
 
 	if h.IsFile {
@@ -289,8 +353,11 @@ func parseHeader(line string) (Header, bool) {
 			fmt.Sscanf(field, "range %d", &h.Range)
 		case strings.HasPrefix(field, "origline "):
 			fmt.Sscanf(field, "origline %d", &h.OrigLine)
+		case strings.HasPrefix(field, "review "):
+			h.ReviewState = ReviewState(strings.ToUpper(strings.TrimPrefix(field, "review ")))
 		case strings.HasPrefix(field, "prrc ") || strings.HasPrefix(field, "ic ") ||
-			strings.HasPrefix(field, "prrt ") || strings.HasPrefix(field, "pr "):
+			strings.HasPrefix(field, "prrt ") || strings.HasPrefix(field, "prr ") ||
+			strings.HasPrefix(field, "pr "):
 			h.NodeID = parseNodeID(field)
 		}
 	}
@@ -324,164 +391,108 @@ func Serialize(pr *PullRequest, opts SerializeOptions) error {
 // serializeFileComments writes review threads as comments into a source file.
 func serializeFileComments(fsys fs.FS, path string, threads []ReviewThread) error {
 	// Read original file (may not exist for deleted files)
-	content, err := fsReadFile(fsys, path)
+	content, err := fs.ReadFile(fsys, path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("reading file: %w", err)
 	}
 
-	style := getCommentStyle(path)
-
 	// Strip existing craft comments to make serialization idempotent
 	var lines []string
 	if content != nil {
-		for _, line := range strings.Split(string(content), "\n") {
-			// Check if line contains any craft box character after comment prefix
-			_, _, isCraft := parseCraftLine(line, style.linePrefix)
-			if !isCraft {
-				lines = append(lines, line)
-			}
-		}
+		lines, _ = stripCraftLines(strings.Split(string(content), "\n"))
 	}
 
-	// Separate threads into valid (line in bounds, RIGHT side) and outdated
-	// LEFT side comments are on deleted/old code, so treat as outdated
-	var validThreads, outdatedThreads []ReviewThread
-	for _, thread := range threads {
-		if thread.DiffSide == DiffSideLeft {
-			// LEFT side = comment on old/deleted code
-			outdatedThreads = append(outdatedThreads, thread)
-		} else if thread.Line >= 1 && thread.Line <= len(lines) {
-			validThreads = append(validThreads, thread)
-		} else {
-			outdatedThreads = append(outdatedThreads, thread)
-		}
-	}
+	style := getCommentStyle(path)
 
-	// Sort valid threads by line number (descending) so we insert from bottom to top
-	// This way line numbers don't shift as we insert
-	sort.Slice(validThreads, func(i, j int) bool {
-		return validThreads[i].Line > validThreads[j].Line
-	})
-
-	// Group threads by line for handling multiple threads on same line
+	// Group in-bounds threads by line. LEFT side comments are on old/deleted
+	// code, so they go in the outdated section along with out-of-bounds ones.
 	threadsByLine := make(map[int][]ReviewThread)
-	for _, thread := range validThreads {
-		threadsByLine[thread.Line] = append(threadsByLine[thread.Line], thread)
+	var outdated []ReviewThread
+	for _, t := range threads {
+		if t.DiffSide != DiffSideLeft && t.Line >= 1 && t.Line <= len(lines) {
+			threadsByLine[t.Line] = append(threadsByLine[t.Line], t)
+		} else {
+			outdated = append(outdated, t)
+		}
 	}
 
-	// Calculate prefix length for wrapping: "// ║ " = comment + space + box + space
-	prefixLen := len(style.linePrefix) + 1 + len(boxBody) + 1
-
-	// Get line numbers and sort in descending order so insertions don't shift earlier lines
-	var lineNums []int
-	for line := range threadsByLine {
-		lineNums = append(lineNums, line)
-	}
-	sort.Sort(sort.Reverse(sort.IntSlice(lineNums)))
-
-	// Process each line's threads (in descending line order)
+	// Insert from the bottom up so earlier line numbers don't shift
+	lineNums := slices.Sorted(maps.Keys(threadsByLine))
+	slices.Reverse(lineNums)
 	for _, line := range lineNums {
 		lineThreads := threadsByLine[line]
-		// Sort threads on same line by first comment time
-		sort.Slice(lineThreads, func(i, j int) bool {
-			if len(lineThreads[i].Comments) == 0 || len(lineThreads[j].Comments) == 0 {
-				return false
-			}
-			return lineThreads[i].Comments[0].CreatedAt.Before(lineThreads[j].Comments[0].CreatedAt)
+		slices.SortStableFunc(lineThreads, func(a, b ReviewThread) int {
+			return firstCommentTime(a).Compare(firstCommentTime(b))
 		})
-
-		// Get indentation from the target line
 		indent := getIndent(lines[line-1])
-
 		var commentLines []string
-		for threadIdx, thread := range lineThreads {
-			for i, comment := range thread.Comments {
-				// Determine box char: ╓ for first comment or new thread, ╟ for replies
-				boxChar := boxReply
-				if i == 0 && threadIdx == 0 {
-					boxChar = boxThread // first comment of first thread
-				} else if i == 0 && threadIdx > 0 {
-					boxChar = boxThread // first comment of subsequent thread (new thread)
-				}
-
-				header := Header{
-					Author:     comment.Author.Login,
-					Timestamp:  comment.CreatedAt,
-					NodeID:     comment.ID,
-					IsNew:      comment.IsNew,
-					IsFile:     thread.SubjectType == SubjectTypeFile,
-					IsOutdated: thread.IsOutdated,
-					IsResolved: thread.IsResolved,
-				}
-
-				// Handle range comments
-				if thread.StartLine != nil && *thread.StartLine != thread.Line {
-					header.Range = *thread.StartLine - thread.Line // negative
-				}
-
-				commentLines = append(commentLines, indent+formatCraftLine(style.linePrefix, boxChar, formatHeader(header)))
-
-				// Wrap and add body lines
-				wrappedBody := wrapCommentBody(comment.Body, prefixLen+len(indent))
-				for _, bodyLine := range strings.Split(wrappedBody, "\n") {
-					commentLines = append(commentLines, indent+formatCraftLine(style.linePrefix, boxBody, bodyLine))
-				}
-			}
+		for _, t := range lineThreads {
+			commentLines = append(commentLines, formatThread(t, style, indent, false)...)
 		}
-
-		// Insert after the target line (line numbers are 1-based)
-		newLines := make([]string, 0, len(lines)+len(commentLines))
-		newLines = append(newLines, lines[:line]...)
-		newLines = append(newLines, commentLines...)
-		newLines = append(newLines, lines[line:]...)
-		lines = newLines
+		lines = slices.Insert(lines, line, commentLines...)
 	}
 
-	// Append outdated threads at end of file
-	if len(outdatedThreads) > 0 {
-		// Sort by original line number for consistent ordering
-		sort.Slice(outdatedThreads, func(i, j int) bool {
-			return outdatedThreads[i].OriginalLine < outdatedThreads[j].OriginalLine
+	if len(outdated) > 0 {
+		slices.SortStableFunc(outdated, func(a, b ReviewThread) int {
+			return cmp.Compare(a.OriginalLine, b.OriginalLine)
 		})
-
 		lines = append(lines, "", style.linePrefix+" "+outdatedCommentsHeader)
-
-		for threadIdx, thread := range outdatedThreads {
-			for i, comment := range thread.Comments {
-				// ╓ for first comment or new thread, ╟ for replies
-				boxChar := boxReply
-				if i == 0 {
-					boxChar = boxThread // new thread for each outdated thread
-				}
-				_ = threadIdx // each outdated thread starts fresh
-
-				header := Header{
-					Author:     comment.Author.Login,
-					Timestamp:  comment.CreatedAt,
-					NodeID:     comment.ID,
-					IsNew:      comment.IsNew,
-					IsFile:     thread.SubjectType == SubjectTypeFile,
-					IsOutdated: true,
-					IsResolved: thread.IsResolved,
-					OrigLine:   thread.OriginalLine,
-				}
-
-				lines = append(lines, formatCraftLine(style.linePrefix, boxChar, formatHeader(header)))
-
-				// Wrap and add body lines
-				wrappedBody := wrapCommentBody(comment.Body, prefixLen)
-				for _, bodyLine := range strings.Split(wrappedBody, "\n") {
-					lines = append(lines, formatCraftLine(style.linePrefix, boxBody, bodyLine))
-				}
-			}
+		for _, t := range outdated {
+			lines = append(lines, formatThread(t, style, "", true)...)
 		}
 	}
 
-	// Write back
 	return fsWriteFile(fsys, path, []byte(strings.Join(lines, "\n")))
 }
 
-// serializePRState writes PR-STATE.txt with metadata and issue comments.
+func firstCommentTime(t ReviewThread) time.Time {
+	if len(t.Comments) == 0 {
+		return time.Time{}
+	}
+	return t.Comments[0].CreatedAt
+}
+
+// formatThread renders a thread as craft comment lines. Outdated threads go at
+// the end of the file and record their original line instead of a range.
+func formatThread(t ReviewThread, style commentStyle, indent string, outdated bool) []string {
+	// Width of the line prefix, e.g. "\t// ║ "
+	prefixLen := len(indent) + len(style.linePrefix) + 3
+
+	var lines []string
+	for i, c := range t.Comments {
+		boxChar := boxReply
+		if i == 0 {
+			boxChar = boxThread
+		}
+		h := Header{
+			Author:     c.Author.Login,
+			Timestamp:  c.CreatedAt,
+			NodeID:     c.ID,
+			IsNew:      c.IsNew,
+			IsFile:     t.SubjectType == SubjectTypeFile,
+			IsOutdated: t.IsOutdated || outdated,
+			IsResolved: t.IsResolved,
+		}
+		if outdated {
+			h.OrigLine = t.OriginalLine
+		} else if t.StartLine != nil && *t.StartLine != t.Line {
+			h.Range = *t.StartLine - t.Line // negative
+		}
+		lines = append(lines, indent+formatCraftLine(style.linePrefix, boxChar, formatHeader(h)))
+		for _, bodyLine := range strings.Split(wrapCommentBody(c.Body, prefixLen), "\n") {
+			lines = append(lines, indent+formatCraftLine(style.linePrefix, boxBody, bodyLine))
+		}
+	}
+	return lines
+}
+
+// prStateEntry is a top-level comment or review body in PR-STATE.txt.
+type prStateEntry struct {
+	header Header
+	body   string
+}
+
+// serializePRState writes PR-STATE.txt with metadata, issue comments, and review bodies.
 func serializePRState(pr *PullRequest, fsys fs.FS) error {
 	var buf strings.Builder
 
@@ -508,20 +519,43 @@ func serializePRState(pr *PullRequest, fsys fs.FS) error {
 	}
 	buf.WriteString("\n")
 
-	// Issue comments
-	for _, comment := range pr.IssueComments {
-		header := Header{
-			Author:    comment.Author.Login,
-			Timestamp: comment.CreatedAt,
-			NodeID:    comment.ID,
-			IsNew:     comment.IsNew,
+	var entries []prStateEntry
+	for _, c := range pr.IssueComments {
+		entries = append(entries, prStateEntry{
+			header: Header{Author: c.Author.Login, Timestamp: c.CreatedAt, NodeID: c.ID, IsNew: c.IsNew},
+			body:   c.Body,
+		})
+	}
+	for _, r := range pr.Reviews {
+		// Reviews with no body are just containers for line comments, unless
+		// their state is interesting on its own.
+		if r.Body == "" && r.State != ReviewStateApproved && r.State != ReviewStateChangesRequested {
+			continue
 		}
-		buf.WriteString(formatHeader(header) + "\n")
+		at := r.CreatedAt
+		if r.SubmittedAt != nil {
+			at = *r.SubmittedAt
+		}
+		entries = append(entries, prStateEntry{
+			header: Header{Author: r.Author.Login, Timestamp: at, NodeID: r.ID, ReviewState: r.State},
+			body:   r.Body,
+		})
+	}
+	// New comments have no timestamp; keep them at the end
+	slices.SortStableFunc(entries, func(a, b prStateEntry) int {
+		if a.header.IsNew != b.header.IsNew {
+			if a.header.IsNew {
+				return 1
+			}
+			return -1
+		}
+		return a.header.Timestamp.Compare(b.header.Timestamp)
+	})
 
-		// Wrap body (no prefix for PR-STATE.txt)
-		wrappedBody := wrapCommentBody(comment.Body, 0)
-		for _, line := range strings.Split(wrappedBody, "\n") {
-			buf.WriteString(line + "\n")
+	for _, e := range entries {
+		buf.WriteString(formatHeader(e.header) + "\n")
+		if e.body != "" {
+			buf.WriteString(wrapCommentBody(e.body, 0) + "\n")
 		}
 		buf.WriteString("\n")
 	}
@@ -534,7 +568,7 @@ func Deserialize(opts SerializeOptions) (*PullRequest, error) {
 	pr := &PullRequest{}
 
 	// Read PR-STATE.txt first to get metadata
-	stateContent, err := fsReadFile(opts.FS, prStateFile)
+	stateContent, err := fs.ReadFile(opts.FS, prStateFile)
 	if err != nil {
 		return nil, fmt.Errorf("reading PR state: %w", err)
 	}
@@ -569,80 +603,96 @@ func Deserialize(opts SerializeOptions) (*PullRequest, error) {
 	return pr, nil
 }
 
+// parsePRHeader parses the PR metadata line at the top of PR-STATE.txt into pr.
+// Returns false if line isn't a PR metadata line.
+func parsePRHeader(line string, pr *PullRequest) bool {
+	content, ok := strings.CutPrefix(line, headerStart+" ")
+	if !ok {
+		return false
+	}
+	fields := strings.Split(content, headerFieldSep)
+	if !slices.Contains(fields, "pr") {
+		return false
+	}
+	for _, field := range fields {
+		key, val, _ := strings.Cut(field, " ")
+		switch {
+		case key == "number":
+			pr.Number, _ = strconv.Atoi(val)
+		case key == "head":
+			pr.HeadRefOID = val
+		case key == "base":
+			pr.BaseRefOID = val
+		case key == "pr" && val != "":
+			pr.ID = parseNodeID(field)
+		case strings.HasPrefix(field, "@"):
+			pr.Author.Login = field[1:]
+		}
+	}
+	return true
+}
 
 // deserializePRState parses PR-STATE.txt into the PullRequest.
 func deserializePRState(pr *PullRequest, content string) error {
-	lines := strings.Split(content, "\n")
-	var currentComment *IssueComment
+	var current *Header
 	var bodyLines []string
 
-	flushComment := func() {
-		if currentComment != nil {
-			body := strings.TrimSpace(strings.Join(bodyLines, "\n"))
-			// Unwrap soft-wrapped lines to restore original markdown
-			currentComment.Body = unwrapCommentBody(body)
-			pr.IssueComments = append(pr.IssueComments, *currentComment)
-			currentComment = nil
-			bodyLines = nil
+	flush := func() {
+		if current == nil {
+			return
 		}
+		// Unwrap soft-wrapped lines to restore original markdown
+		body := unwrapCommentBody(strings.TrimSpace(strings.Join(bodyLines, "\n")))
+		if current.ReviewState != "" {
+			pr.Reviews = append(pr.Reviews, Review{
+				ID:        current.NodeID,
+				Author:    Actor{Login: current.Author},
+				State:     current.ReviewState,
+				Body:      body,
+				CreatedAt: current.Timestamp,
+			})
+		} else {
+			pr.IssueComments = append(pr.IssueComments, IssueComment{
+				ID:        current.NodeID,
+				Author:    Actor{Login: current.Author},
+				Body:      body,
+				CreatedAt: current.Timestamp,
+				UpdatedAt: current.Timestamp,
+				IsNew:     current.IsNew,
+			})
+		}
+		current = nil
+		bodyLines = nil
 	}
 
-	for _, line := range lines {
+	for _, line := range strings.Split(content, "\n") {
 		trimmed := strings.TrimSpace(line)
-
-		// Check for header
+		if parsePRHeader(trimmed, pr) {
+			flush()
+			continue
+		}
 		header, isHeader := parseHeader(trimmed)
 		if !isHeader {
-			// Body line for current comment
-			if currentComment != nil {
+			// Body line for current comment (the PR description has no header and is skipped)
+			if current != nil {
 				bodyLines = append(bodyLines, line)
 			}
 			continue
 		}
-
-		flushComment()
-
-		// Check if it's the PR metadata header
-		if strings.Contains(trimmed, headerFieldSep+"pr"+headerFieldSep) ||
-			strings.HasPrefix(trimmed, headerStart+" pr"+headerFieldSep) {
-			// Parse PR metadata from header
-			pr.ID = header.NodeID
-			pr.Author.Login = header.Author
-			// Parse additional fields from the raw line
-			if match := regexp.MustCompile(`number (\d+)`).FindStringSubmatch(trimmed); match != nil {
-				fmt.Sscanf(match[1], "%d", &pr.Number)
-			}
-			if match := regexp.MustCompile(`head ([a-f0-9]+)`).FindStringSubmatch(trimmed); match != nil {
-				pr.HeadRefOID = match[1]
-			}
-			if match := regexp.MustCompile(`base ([a-f0-9]+)`).FindStringSubmatch(trimmed); match != nil {
-				pr.BaseRefOID = match[1]
-			}
-			continue
-		}
-
-		// It's a comment header
-		currentComment = &IssueComment{
-			ID:        header.NodeID,
-			Author:    Actor{Login: header.Author},
-			CreatedAt: header.Timestamp,
-			UpdatedAt: header.Timestamp,
-			IsNew:     header.IsNew,
-		}
+		flush()
+		current = &header
 	}
 
-	flushComment()
+	flush()
 	return nil
 }
 
 // deserializeFileComments parses craft comments from a source file.
 func deserializeFileComments(fsys fs.FS, path string) ([]ReviewThread, error) {
-	content, err := fsReadFile(fsys, path)
+	content, err := fs.ReadFile(fsys, path)
 	if err != nil {
 		return nil, err
 	}
-
-	style := getCommentStyle(path)
 
 	// Skip binary files or files that don't contain any box characters
 	if bytes.IndexByte(content, 0) >= 0 {
@@ -660,6 +710,7 @@ func deserializeFileComments(fsys fs.FS, path string) ([]ReviewThread, error) {
 	var currentComment *ReviewComment
 	var bodyLines []string
 	var lastCodeLine int // Line number of the last non-craft line
+	inOutdated := false  // Inside the outdated comments section at the end of the file
 
 	flushComment := func() {
 		if currentComment != nil {
@@ -685,8 +736,14 @@ func deserializeFileComments(fsys fs.FS, path string) ([]ReviewThread, error) {
 	lines := strings.Split(string(content), "\n")
 	sourceLineNum := 0 // line number excluding craft comments
 	for _, line := range lines {
+		if isOutdatedHeader(line) {
+			flushThread()
+			inOutdated = true
+			continue
+		}
+
 		// Check if this is a craft line
-		boxChar, craftContent, isCraft := parseCraftLine(line, style.linePrefix)
+		boxChar, craftContent, isCraft := parseCraftLine(line)
 		if !isCraft {
 			// Non-craft line - this ends any current thread
 			flushThread()
@@ -716,6 +773,7 @@ func deserializeFileComments(fsys fs.FS, path string) ([]ReviewThread, error) {
 				Line:        lastCodeLine,
 				DiffSide:    DiffSideRight, // Default
 				SubjectType: SubjectTypeLine,
+				IsOutdated:  inOutdated,
 			}
 			if header.IsFile {
 				currentThread.SubjectType = SubjectTypeFile

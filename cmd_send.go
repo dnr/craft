@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 
+	"github.com/shurcooL/githubv4"
 	"github.com/spf13/cobra"
 )
 
@@ -38,6 +39,7 @@ func init() {
 	sendCmd.Flags().BoolVar(&flagSendPending, "pending", false, "Leave review in pending state (don't submit)")
 	sendCmd.Flags().BoolVar(&flagSendReplyOnly, "reply-only", false, "Send only replies to existing threads (skip code change check, skip re-serialize)")
 	sendCmd.MarkFlagsMutuallyExclusive("approve", "request-changes", "pending")
+	rootCmd.AddCommand(sendCmd)
 }
 
 func runSend(cmd *cobra.Command, args []string) error {
@@ -89,16 +91,14 @@ func runSend(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("--reply-only: found %d new thread(s); only replies to existing threads are allowed in this mode", len(review.NewThreads))
 	}
 
-	// Set review event
 	if flagSendApprove {
-		review.ReviewEvent = "APPROVE"
+		review.Event = githubv4.PullRequestReviewEventApprove
 	} else if flagSendRequestChanges {
-		review.ReviewEvent = "REQUEST_CHANGES"
-	} else if flagSendPending {
-		review.ReviewEvent = "PENDING"
+		review.Event = githubv4.PullRequestReviewEventRequestChanges
 	}
+	review.Pending = flagSendPending
 
-	if review.IsEmpty() && review.ReviewEvent != "APPROVE" {
+	if review.IsEmpty() && review.Event != githubv4.PullRequestReviewEventApprove {
 		fmt.Println("No new comments to send.")
 		return nil
 	}
@@ -119,26 +119,27 @@ func runSend(cmd *cobra.Command, args []string) error {
 
 	ctx := cmd.Context()
 
-	// Check if PR head has changed
+	// Check if PR head has changed, and get thread IDs for replies
 	fmt.Print("Checking PR status... ")
-	currentHead, err := client.FetchPRHead(ctx, owner, repo, prNumber)
+	remotePR, err := client.FetchPullRequest(ctx, owner, repo, prNumber)
 	if err != nil {
-		return fmt.Errorf("checking PR head: %w", err)
+		return fmt.Errorf("fetching PR: %w", err)
 	}
-	if currentHead != pr.HeadRefOID {
+	if remotePR.HeadRefOID != pr.HeadRefOID {
 		fmt.Println("changed!")
-		fmt.Printf("\nPR has been updated (local: %s, remote: %s)\n", pr.HeadRefOID[:12], currentHead[:12])
-		fmt.Println("\nTo update your local state while preserving your comments:")
-		fmt.Println("  1. Commit your changes:  git add -A && git commit -m 'my comments'")
-		fmt.Println("  2. Fetch new PR head:    git fetch origin refs/pull/" + fmt.Sprint(prNumber) + "/head")
-		fmt.Println("  3. Merge:                git merge FETCH_HEAD")
-		fmt.Println("  4. Resolve any conflicts, then run 'craft send' again")
+		fmt.Printf("\nPR has been updated (local: %s, remote: %s)\n", shortOID(pr.HeadRefOID), shortOID(remotePR.HeadRefOID))
+		fmt.Printf("\nCommit your comments, merge in the new PR head (refs/pull/%d/head from %s),\n", prNumber, remote)
+		fmt.Println("resolve any conflicts, then run 'craft send' again.")
+		if vcs.Name() == "git" {
+			fmt.Println("\n  git add -A && git commit -m 'my comments'")
+			fmt.Printf("  git fetch %s refs/pull/%d/head\n", remote, prNumber)
+			fmt.Println("  git merge FETCH_HEAD")
+		}
 		return fmt.Errorf("PR head has changed; merge required")
 	}
 	fmt.Println("ok")
 
-	// Send the review
-	if err := review.Send(ctx, client, pr.ID, pr.HeadRefOID, flagSendDiscardPendingReview); err != nil {
+	if err := review.Send(ctx, client, pr.ID, pr.HeadRefOID, remotePR.ThreadIDsByComment(), flagSendDiscardPendingReview); err != nil {
 		return err
 	}
 
@@ -173,7 +174,7 @@ func runSend(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Println("done")
 
-	if review.ReviewEvent == "PENDING" {
+	if review.Pending {
 		fmt.Println("\nReview left in pending state")
 	} else {
 		fmt.Println("\nReview sent successfully!")
