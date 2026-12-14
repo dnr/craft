@@ -110,6 +110,8 @@ Vim commands:
 
 `:Csplit`: open diffsplit
 
+`:Csend [flags]`: save all buffers, run `craft send [flags]`, and reload
+
 Vim bindings:
 
 `<Leader>C`: new comment or reply (normal or visual)

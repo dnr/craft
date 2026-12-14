@@ -220,3 +220,21 @@ function! craft#Diffsplit()
   endif
   execute 'Gdiffsplit ' . g:craft_base
 endfunction
+
+" ============================================================================
+" Sending
+" ============================================================================
+
+" Save all buffers, run 'craft send' with the given args, then reload buffers
+" (send re-serializes comments and commits).
+function! craft#Send(args)
+  wall
+  execute '!craft send ' . a:args
+  checktime
+endfunction
+
+function! craft#SendComplete(arglead, cmdline, cursorpos)
+  let l:flags = ['--approve', '--request-changes', '--pending', '--reply-only',
+        \ '--dry-run', '--discard-pending-review']
+  return filter(l:flags, 'stridx(v:val, a:arglead) == 0')
+endfunction
