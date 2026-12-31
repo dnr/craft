@@ -365,7 +365,9 @@ func parseHeader(line string) (Header, bool) {
 	return h, true
 }
 
-// Serialize writes the PR data to files in the filesystem.
+// Serialize writes the PR data to files in the filesystem. A failure on one
+// file doesn't stop the others from being written; all errors are returned
+// joined together.
 func Serialize(pr *PullRequest, opts SerializeOptions) error {
 	// Group threads by file path
 	threadsByFile := make(map[string][]ReviewThread)
@@ -373,19 +375,20 @@ func Serialize(pr *PullRequest, opts SerializeOptions) error {
 		threadsByFile[thread.Path] = append(threadsByFile[thread.Path], thread)
 	}
 
-	// Process each file
-	for path, threads := range threadsByFile {
-		if err := serializeFileComments(opts.FS, path, threads); err != nil {
-			return fmt.Errorf("serializing %s: %w", path, err)
+	// Process each file, in sorted order for deterministic behavior
+	var errs []error
+	for _, path := range slices.Sorted(maps.Keys(threadsByFile)) {
+		if err := serializeFileComments(opts.FS, path, threadsByFile[path]); err != nil {
+			errs = append(errs, fmt.Errorf("serializing %s: %w", path, err))
 		}
 	}
 
 	// Write PR-STATE.txt
 	if err := serializePRState(pr, opts.FS); err != nil {
-		return fmt.Errorf("serializing PR state: %w", err)
+		errs = append(errs, fmt.Errorf("serializing PR state: %w", err))
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // serializeFileComments writes review threads as comments into a source file.

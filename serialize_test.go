@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -749,6 +751,57 @@ func TestDeletedFileCreatesOutdatedOnly(t *testing.T) {
 	assert.Contains(t, content, "━━━━━━━━━ outdated comments")
 	assert.Contains(t, content, "Comment on deleted file")
 	assert.Contains(t, content, "origline 10")
+}
+
+func TestSerializeContinuesAfterFileError(t *testing.T) {
+	// A failure writing one file shouldn't prevent other files or PR state
+	// from being written.
+	thread := func(id, path string) ReviewThread {
+		return ReviewThread{
+			ID:           "PRRT_" + id,
+			Path:         path,
+			DiffSide:     DiffSideRight,
+			Line:         1,
+			OriginalLine: 1,
+			SubjectType:  SubjectTypeLine,
+			Comments: []ReviewComment{{
+				ID:        "PRRC_" + id,
+				Author:    Actor{Login: "alice"},
+				Body:      "comment " + id,
+				CreatedAt: time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC),
+			}},
+		}
+	}
+	pr := &PullRequest{
+		ID:         "PR_test",
+		Number:     1,
+		HeadRefOID: "abcd1234",
+		ReviewThreads: []ReviewThread{
+			thread("a", "a.go"),
+			thread("bad", "blocker/gone.go"), // parent is a regular file
+			thread("z", "z.go"),
+		},
+	}
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "z.go"), []byte("package z\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "blocker"), []byte("not a dir\n"), 0644))
+
+	err := Serialize(pr, SerializeOptions{FS: DirFS(dir)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "blocker/gone.go")
+
+	for _, f := range []struct{ path, want string }{
+		{"a.go", "comment a"},
+		{"z.go", "comment z"},
+	} {
+		content, err := os.ReadFile(filepath.Join(dir, f.path))
+		require.NoError(t, err)
+		assert.Contains(t, string(content), f.want)
+	}
+	_, err = os.Stat(filepath.Join(dir, prStateFile))
+	assert.NoError(t, err, "PR state should still be written")
 }
 
 func TestLeftSideCommentsAreOutdated(t *testing.T) {
